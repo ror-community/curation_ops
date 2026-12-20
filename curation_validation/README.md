@@ -83,7 +83,7 @@ curation-validation -c records.csv -d /path/to/ror-data.zip -o reports/
 
 | Name | Formats | Requires | Description |
 |------|---------|----------|-------------|
-| `input-file-structure` | csv | | Validates CSV column names, required fields, and update action syntax |
+| `input_file_structure` | csv | | Validates CSV column names, required fields, and update action syntax |
 | `validate_fields` | csv, json | | Checks field values against expected formats and patterns |
 | `leading_trailing` | csv, json | | Detects leading/trailing whitespace or punctuation |
 | `unprintable-chars` | csv, json | | Finds non-printable characters in field values |
@@ -137,6 +137,26 @@ with DecisionsClient.from_env() as client:
 ## Output
 
 Each validator produces a CSV report in the output directory. Files are named `{format}_{validator}.csv` (e.g., `csv_validate_fields.csv`) or `{validator}.csv` for validators that operate on both formats together. Reports are only written when issues are found.
+
+## Reporting issues back to GitHub
+
+`curation-validation-report` reconciles CSV validation reports against GitHub issues for automated QA runs using `github-actions[bot]` (`GITHUB_TOKEN: ${{ github.token }}`):
+
+```bash
+GITHUB_TOKEN="${{ github.token }}" curation-validation-report \
+  --repo ror-community/ror-updates \
+  --input-csv new_records_metadata.csv \
+  --input-csv update_records_metadata.csv \
+  --report-dir reports/new_records_metadata \
+  --report-dir reports/update_records_metadata \
+  --label "repair needed"
+```
+
+- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`) and skips closed issues.
+- Authenticates bot comments by GitHub actor identity (`github-actions[bot]`, user ID `41898282`, or `GET /user` when running locally with a PAT) combined with a fixed first-line marker (`<!-- ror-validation-report:v1 -->`), ignoring spoofed markers and never modifying third-party comments.
+- Adds the configured label (default `repair needed`) and maintains a single bot comment per issue: creates it on first failure, updates it in place via `PATCH` when findings change (ignoring volatile row numbers and Decisions API probability drift), cleans up any duplicate bot comments, and makes no writes when findings are unchanged.
+- Removes the label automatically when a validated issue passes with zero true findings and updates any existing bot comment in place to note that the issues are resolved.
+- Pass `--dry-run` to preview planned label and comment actions without modifying GitHub issues.
 
 ## Testing
 
