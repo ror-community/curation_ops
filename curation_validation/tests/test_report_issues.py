@@ -7,15 +7,22 @@ import requests
 
 from curation_validation.core.exceptions import ConfigurationError, GitHubAPIError
 from curation_validation.report_issues import (
+    DEFAULT_GHA_BOT,
     DEFAULT_LABEL,
     DEFAULT_REPO,
+    GITHUB_ACTIONS_BOT_ID,
+    GITHUB_ACTIONS_BOT_LOGIN,
+    VALIDATION_COMMENT_MARKER,
+    BotActorIdentity,
     GitHubIssuesClient,
     IssueFinding,
     collect_findings,
     compute_fingerprint,
-    extract_latest_report_fingerprint,
+    find_own_marker_comments,
     format_issue_comment,
+    format_resolved_comment,
     format_step_summary,
+    is_own_marker_comment,
     load_checked_issues,
     main,
     parse_args,
@@ -47,6 +54,30 @@ def _mock_response(status_code=200, json_body=None, headers=None, text=""):
     return resp
 
 
+def _bot_comment(comment_id: int, body: str) -> dict:
+    return {
+        "id": comment_id,
+        "body": body,
+        "user": {
+            "login": GITHUB_ACTIONS_BOT_LOGIN,
+            "id": GITHUB_ACTIONS_BOT_ID,
+            "type": "Bot",
+        },
+    }
+
+
+def _user_comment(comment_id: int, body: str, login: str = "someone", user_id: int = 99999) -> dict:
+    return {
+        "id": comment_id,
+        "body": body,
+        "user": {
+            "login": login,
+            "id": user_id,
+            "type": "User",
+        },
+    }
+
+
 class FakeGitHubClient:
     """Stateful in-memory GitHubIssuesClient double for reconciliation tests."""
 
@@ -54,27 +85,43 @@ class FakeGitHubClient:
         self,
         *,
         labeled_issues: set[int] | None = None,
+        closed_issues: set[int] | None = None,
         comments_by_issue: dict[int, list[dict]] | None = None,
         fail_on_issue: set[int] | None = None,
+        fail_on_comment_update: set[int] | None = None,
+        bot_actor: BotActorIdentity = DEFAULT_GHA_BOT,
     ):
+        self.bot_actor = bot_actor
         self.labeled_issues: set[int] = set(labeled_issues or ())
+        self.closed_issues: set[int] = set(closed_issues or ())
         self.comments_by_issue: dict[int, list[dict]] = {
-            k: list(v) for k, v in (comments_by_issue or {}).items()
+            k: [dict(c) for c in v] for k, v in (comments_by_issue or {}).items()
         }
         self.fail_on_issue: set[int] = set(fail_on_issue or ())
+        self.fail_on_comment_update: set[int] = set(fail_on_comment_update or ())
         self.comment_fetches: list[int] = []
         self.labels_added: list[tuple[int, str]] = []
         self.labels_removed: list[tuple[int, str]] = []
         self.comments_created: list[tuple[int, str]] = []
+        self.comments_updated: list[tuple[int, str]] = []
+        self.comments_deleted: list[int] = []
+        self._next_comment_id = 1000
+
+    def get_issue(self, issue_number: int) -> dict:
+        if issue_number in self.fail_on_issue:
+            raise GitHubAPIError("boom", status_code=500)
+        labels = [{"name": DEFAULT_LABEL}] if issue_number in self.labeled_issues else []
+        state = "closed" if issue_number in self.closed_issues else "open"
+        return {"number": issue_number, "state": state, "labels": labels}
 
     def list_open_issues_with_label(self, label: str) -> set[int]:
-        return set(self.labeled_issues)
+        return {n for n in self.labeled_issues if n not in self.closed_issues}
 
     def list_issue_comments(self, issue_number: int) -> list[dict]:
         self.comment_fetches.append(issue_number)
         if issue_number in self.fail_on_issue:
             raise GitHubAPIError("boom", status_code=500)
-        return list(self.comments_by_issue.get(issue_number, []))
+        return [dict(c) for c in self.comments_by_issue.get(issue_number, [])]
 
     def add_label(self, issue_number: int, label: str) -> None:
         if issue_number in self.fail_on_issue:
@@ -88,11 +135,31 @@ class FakeGitHubClient:
         self.labels_removed.append((issue_number, label))
         self.labeled_issues.discard(issue_number)
 
-    def create_comment(self, issue_number: int, body: str) -> None:
+    def create_marker_comment_safely(self, issue_number: int, body: str) -> str:
         if issue_number in self.fail_on_issue:
             raise GitHubAPIError("boom", status_code=500)
+        self._next_comment_id += 1
+        comment_id = self._next_comment_id
         self.comments_created.append((issue_number, body))
-        self.comments_by_issue.setdefault(issue_number, []).append({"body": body})
+        self.comments_by_issue.setdefault(issue_number, []).append(_bot_comment(comment_id, body))
+        return "created"
+
+    def update_comment(self, comment_id: int, body: str) -> None:
+        if comment_id in self.fail_on_comment_update:
+            raise GitHubAPIError("update failed", status_code=500)
+        self.comments_updated.append((comment_id, body))
+        for comments in self.comments_by_issue.values():
+            for comment in comments:
+                if comment.get("id") == comment_id:
+                    comment["body"] = body
+                    return
+
+    def delete_comment(self, comment_id: int) -> None:
+        self.comments_deleted.append(comment_id)
+        for issue_num, comments in self.comments_by_issue.items():
+            self.comments_by_issue[issue_num] = [
+                c for c in comments if c.get("id") != comment_id
+            ]
 
 
 class TestParseIssueNumber:
@@ -195,9 +262,9 @@ class TestReportParsers:
         parsed_b = parse_report_file(report_b, expected_repo=DEFAULT_REPO)
 
         assert set(parsed_a.keys()) == {201}
-        assert compute_fingerprint(parsed_a[201]) == compute_fingerprint(parsed_b[201])
+        assert format_issue_comment(parsed_a[201]) == format_issue_comment(parsed_b[201])
 
-    def test_production_duplicates_fingerprint_ignores_probability_drift(self, tmp_path):
+    def test_production_duplicates_comment_ignores_probability_drift(self, tmp_path):
         fields = [
             "issue_url", "input_id", "input_display_name", "matched_ror_id",
             "matched_display_name", "match_type", "matched_input_name",
@@ -229,10 +296,11 @@ class TestReportParsers:
         f2 = parse_report_file(r2, DEFAULT_REPO)[301]
 
         assert compute_fingerprint(f1) == compute_fingerprint(f2)
+        assert format_issue_comment(f1) == format_issue_comment(f2)
         assert "Harvard University" in f1[0].message
         assert "https://ror.org/03vek6s52" in f1[0].message
 
-    def test_address_discrepancies_fingerprint_ignores_probability_drift(self, tmp_path):
+    def test_address_discrepancies_comment_ignores_probability_drift(self, tmp_path):
         fields = [
             "issue_url", "ror_display_name", "ror_id", "geonames_id",
             "csv_city", "csv_country", "geonames_city", "geonames_country",
@@ -259,7 +327,7 @@ class TestReportParsers:
 
         f1 = parse_report_file(r1, DEFAULT_REPO)[401]
         f2 = parse_report_file(r2, DEFAULT_REPO)[401]
-        assert compute_fingerprint(f1) == compute_fingerprint(f2)
+        assert format_issue_comment(f1) == format_issue_comment(f2)
 
     def test_in_release_duplicates_tags_both_issues_and_merges_match_types(self, tmp_path):
         fields = [
@@ -378,36 +446,113 @@ class TestReportParsers:
         ]
 
 
+class TestBotCommentAuthentication:
+    def test_matches_github_actions_bot_and_rejects_spoofed_comments(self):
+        valid = _bot_comment(10, f"{VALIDATION_COMMENT_MARKER}\nHello")
+        valid_crlf = _bot_comment(11, f"{VALIDATION_COMMENT_MARKER}\r\nHello")
+        spoofed_user = _user_comment(12, f"{VALIDATION_COMMENT_MARKER}\nFake", login="attacker")
+        spoofed_login_as_user = {
+            "id": 13,
+            "body": f"{VALIDATION_COMMENT_MARKER}\nFake",
+            "user": {"login": GITHUB_ACTIONS_BOT_LOGIN, "type": "User"},
+        }
+        other_bot = {
+            "id": 14,
+            "body": f"{VALIDATION_COMMENT_MARKER}\nOther",
+            "user": {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"},
+        }
+        marker_not_at_top = _bot_comment(15, f"Quoted:\n{VALIDATION_COMMENT_MARKER}\nHello")
+
+        assert is_own_marker_comment(valid) is True
+        assert is_own_marker_comment(valid_crlf) is True
+        assert is_own_marker_comment(spoofed_user) is False
+        assert is_own_marker_comment(spoofed_login_as_user) is False
+        assert is_own_marker_comment(other_bot) is False
+        assert is_own_marker_comment(marker_not_at_top) is False
+
+        found = find_own_marker_comments([valid_crlf, spoofed_user, other_bot, valid])
+        assert [c["id"] for c in found] == [10, 11]
+
+
 class TestStateMachineAndReconciliation:
     def _finding(self, msg="Error in 'links': Invalid URL"):
         return IssueFinding(category="Field validation", message=msg, key=("validate_fields", msg))
 
     def test_plan_issue_action_all_transitions(self):
         f1 = [self._finding("Error A")]
-        fp1 = compute_fingerprint(f1)
-        c1 = {"body": format_issue_comment(f1, fp1)}
+        body1 = format_issue_comment(f1)
+        c1 = _bot_comment(100, body1)
 
         f2 = [self._finding("Error B")]
-        fp2 = compute_fingerprint(f2)
-        c2 = {"body": format_issue_comment(f2, fp2)}
+        body2 = format_issue_comment(f2)
+        c2 = _bot_comment(200, body2)
 
-        # New failure -> comment and label
-        assert plan_issue_action(1, f1, has_label=False, comments=[]).action == "comment_and_label"
-        # Same failure, already labeled & commented -> unchanged
-        assert plan_issue_action(1, f1, has_label=True, comments=[c1]).action == "unchanged"
-        # Same failure, comment exists, label manually stripped -> add_label_only (no dup comment)
-        assert plan_issue_action(1, f1, has_label=False, comments=[c1]).action == "add_label_only"
-        # Changed failure while labeled -> comment_only
-        assert plan_issue_action(1, f2, has_label=True, comments=[c1]).action == "comment_only"
-        # Reverted to old failure after a newer comment -> posts fresh comment (checks LATEST marker)
-        assert extract_latest_report_fingerprint([c1, c2]) == fp2
-        assert plan_issue_action(1, f1, has_label=True, comments=[c1, c2]).action == "comment_only"
-        # Clean issue with label -> remove_label
-        assert plan_issue_action(1, [], has_label=True, comments=[]).action == "remove_label"
-        # Clean issue without label -> unchanged
-        assert plan_issue_action(1, [], has_label=False, comments=[]).action == "unchanged"
+        spoofed = _user_comment(50, body1, login="attacker")
 
-    def test_idempotent_multi_night_lifecycle(self, tmp_path):
+        # New failure -> create comment and add label
+        p = plan_issue_action(1, f1, has_label=False, comments=[])
+        assert p.add_label is True
+        assert p.comment_action == "create"
+        assert p.comment_body == body1
+
+        # Spoofed marker comment from non-bot -> ignored; bot still creates its own comment
+        p_spoof = plan_issue_action(1, f1, has_label=False, comments=[spoofed])
+        assert p_spoof.add_label is True
+        assert p_spoof.comment_action == "create"
+        assert p_spoof.duplicate_comment_ids == ()
+
+        # Same failure, already labeled & commented by bot -> no-op
+        p_noop = plan_issue_action(1, f1, has_label=True, comments=[c1])
+        assert p_noop.is_noop is True
+
+        # Same failure, bot comment exists, label manually stripped -> add label only
+        p_relabel = plan_issue_action(1, f1, has_label=False, comments=[c1])
+        assert p_relabel.add_label is True
+        assert p_relabel.comment_action == "none"
+
+        # Changed failure while labeled -> PATCH existing bot comment in place
+        p_update = plan_issue_action(1, f2, has_label=True, comments=[c1])
+        assert p_update.add_label is False
+        assert p_update.comment_action == "update"
+        assert p_update.target_comment_id == 100
+        assert p_update.comment_body == body2
+
+        # Duplicate bot comments -> delete older, update newest if needed
+        p_dedup = plan_issue_action(1, f2, has_label=True, comments=[c1, c2])
+        assert p_dedup.duplicate_comment_ids == (100,)
+        assert p_dedup.comment_action == "none"  # c2 already matches body2
+
+        p_dedup_update = plan_issue_action(1, f1, has_label=True, comments=[c1, c2])
+        assert p_dedup_update.duplicate_comment_ids == (100,)
+        assert p_dedup_update.comment_action == "update"
+        assert p_dedup_update.target_comment_id == 200
+        assert p_dedup_update.comment_body == body1
+
+        # Remediated with bot comment -> remove label and update bot comment to resolved
+        p_rem = plan_issue_action(1, [], has_label=True, comments=[spoofed, c1])
+        assert p_rem.remove_label is True
+        assert p_rem.comment_action == "update"
+        assert p_rem.target_comment_id == 100
+        assert p_rem.duplicate_comment_ids == ()
+        assert p_rem.comment_body == format_resolved_comment()
+
+        # Remediated without any bot comment (manual label) -> remove label only
+        p_rem_manual = plan_issue_action(1, [], has_label=True, comments=[spoofed])
+        assert p_rem_manual.remove_label is True
+        assert p_rem_manual.comment_action == "none"
+
+        # Clean issue without label -> no-op
+        assert plan_issue_action(1, [], has_label=False, comments=[]).is_noop is True
+
+        # Re-broken after remediation -> re-add label and PATCH resolved comment in place
+        resolved_comment = _bot_comment(100, format_resolved_comment())
+        p_rebreak = plan_issue_action(1, f1, has_label=False, comments=[resolved_comment])
+        assert p_rebreak.add_label is True
+        assert p_rebreak.comment_action == "update"
+        assert p_rebreak.target_comment_id == 100
+        assert p_rebreak.comment_body == body1
+
+    def test_idempotent_multi_night_lifecycle_with_in_place_updates(self, tmp_path):
         input_csv = _write_csv(
             tmp_path / "input" / "new_records_metadata.csv",
             ["html_url", "id"],
@@ -415,11 +560,13 @@ class TestStateMachineAndReconciliation:
                 {"html_url": "https://github.com/ror-community/ror-updates/issues/1", "id": ""},
                 {"html_url": "https://github.com/ror-community/ror-updates/issues/2", "id": ""},
                 {"html_url": "https://github.com/ror-community/ror-updates/issues/3", "id": ""},
+                {"html_url": "https://github.com/ror-community/ror-updates/issues/4", "id": ""},
             ],
         )
         report_dir = tmp_path / "reports"
-        # Issue 1 has an error; Issue 2 has only a warning (ignored); Issue 3 is clean.
-        # Issue 99 has 'repair needed' but is NOT in input_csv -> must NOT be touched!
+        # #1 has real error (and a spoofed user comment); #2 has warning only;
+        # #3 is clean (manually labeled); #4 is closed (must be skipped);
+        # #99 is labeled but not in input_csv (must not be touched).
         _write_csv(
             report_dir / "csv_validate_fields.csv",
             ["issue_url", "ror_id", "error_warning"],
@@ -434,50 +581,181 @@ class TestStateMachineAndReconciliation:
                     "ror_id": "",
                     "error_warning": "Warning in 'AcR*en': Potential invalid value(s)",
                 },
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/4",
+                    "ror_id": "",
+                    "error_warning": "Error in 'status': bad",
+                },
             ],
         )
 
-        client = FakeGitHubClient(labeled_issues={3, 99})
+        spoofed = _user_comment(55, f"{VALIDATION_COMMENT_MARKER}\nspoofed", login="attacker")
+        client = FakeGitHubClient(
+            labeled_issues={3, 99},
+            closed_issues={4},
+            comments_by_issue={1: [spoofed]},
+        )
 
-        # Night 1: #1 labeled + commented; #2 ignored (warning only); #3 remediated; #99 untouched.
+        # Night 1: #1 labeled + bot comment created (spoofed ignored); #2 ignored;
+        # #3 remediated (label removed, no comment posted); #4 skipped (closed); #99 untouched.
         s1 = reconcile_validation_issues(
             input_csvs=[input_csv],
             report_dirs=[report_dir],
             client=client,
         )
-        assert s1.checked_count == 3
+        assert s1.checked_count == 4
         assert s1.labeled == [1]
-        assert s1.commented == [1]
+        assert s1.comments_created == [1]
+        assert s1.comments_updated == []
         assert s1.remediated == [3]
+        assert s1.skipped_closed == [4]
         assert client.labeled_issues == {1, 99}
-        # Only issue 1 needed a comments fetch (not #2 or #3).
-        assert client.comment_fetches == [1]
+        # Only #1 (flagged) and #3 (remediated with label) fetched comments, not #2 or #4.
+        assert client.comment_fetches == [1, 3]
+        assert len(client.comments_by_issue[1]) == 2  # spoofed + 1 bot comment
+        bot_comment_id = client.comments_by_issue[1][1]["id"]
 
         # Night 2 (identical state): zero writes!
         client.labels_added.clear()
         client.labels_removed.clear()
         client.comments_created.clear()
+        client.comments_updated.clear()
         s2 = reconcile_validation_issues(
             input_csvs=[input_csv],
             report_dirs=[report_dir],
             client=client,
         )
         assert s2.labeled == []
-        assert s2.commented == []
+        assert s2.comments_created == []
+        assert s2.comments_updated == []
         assert s2.remediated == []
         assert s2.unchanged == [1, 2, 3]
         assert client.labels_added == []
         assert client.comments_created == []
+        assert client.comments_updated == []
 
-        # Night 3: issue #1 fixed -> repair needed removed!
-        (report_dir / "csv_validate_fields.csv").unlink()
+        # Night 3 (findings on #1 change): PATCH bot comment in place, no new comment!
+        _write_csv(
+            report_dir / "csv_validate_fields.csv",
+            ["issue_url", "ror_id", "error_warning"],
+            [
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/1",
+                    "ror_id": "",
+                    "error_warning": "Error in 'types': Invalid type",
+                },
+            ],
+        )
         s3 = reconcile_validation_issues(
             input_csvs=[input_csv],
             report_dirs=[report_dir],
             client=client,
         )
-        assert s3.remediated == [1]
+        assert s3.comments_created == []
+        assert s3.comments_updated == [1]
+        assert s3.labeled == []
+        assert len(client.comments_by_issue[1]) == 2  # still spoofed + 1 bot comment
+        assert client.comments_by_issue[1][0]["body"] == spoofed["body"]  # untouched
+        assert "Invalid type" in client.comments_by_issue[1][1]["body"]
+        assert client.comments_updated == [(bot_comment_id, client.comments_by_issue[1][1]["body"])]
+
+        # Night 4 (#1 fixed): update bot comment to resolved in place and remove label!
+        client.comments_updated.clear()
+        (report_dir / "csv_validate_fields.csv").unlink()
+        s4 = reconcile_validation_issues(
+            input_csvs=[input_csv],
+            report_dirs=[report_dir],
+            client=client,
+        )
+        assert s4.remediated == [1]
+        assert s4.comments_updated == [1]
         assert client.labeled_issues == {99}
+        assert "resolved" in client.comments_by_issue[1][1]["body"]
+        assert client.comments_by_issue[1][0]["body"] == spoofed["body"]  # untouched
+
+        # Night 5 (#1 breaks again): PATCH resolved bot comment back to error & re-add label!
+        client.comments_updated.clear()
+        client.labels_added.clear()
+        _write_csv(
+            report_dir / "csv_validate_fields.csv",
+            ["issue_url", "ror_id", "error_warning"],
+            [
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/1",
+                    "ror_id": "",
+                    "error_warning": "Error in 'status': Missing value",
+                },
+            ],
+        )
+        s5 = reconcile_validation_issues(
+            input_csvs=[input_csv],
+            report_dirs=[report_dir],
+            client=client,
+        )
+        assert s5.labeled == [1]
+        assert s5.comments_created == []
+        assert s5.comments_updated == [1]
+        assert "Missing value" in client.comments_by_issue[1][1]["body"]
+
+    def test_duplicate_bot_comments_are_cleaned_up(self, tmp_path):
+        input_csv = _write_csv(
+            tmp_path / "new.csv",
+            ["html_url"],
+            [{"html_url": "https://github.com/ror-community/ror-updates/issues/7"}],
+        )
+        report_dir = tmp_path / "reports"
+        _write_csv(
+            report_dir / "csv_validate_fields.csv",
+            ["issue_url", "ror_id", "error_warning"],
+            [{
+                "issue_url": "https://github.com/ror-community/ror-updates/issues/7",
+                "ror_id": "",
+                "error_warning": "Error in 'status': bad",
+            }],
+        )
+        client = FakeGitHubClient(
+            labeled_issues={7},
+            comments_by_issue={
+                7: [
+                    _bot_comment(10, f"{VALIDATION_COMMENT_MARKER}\nold 1"),
+                    _bot_comment(20, f"{VALIDATION_COMMENT_MARKER}\nold 2"),
+                ]
+            },
+        )
+
+        summary = reconcile_validation_issues(
+            input_csvs=[input_csv],
+            report_dirs=[report_dir],
+            client=client,
+        )
+
+        assert summary.duplicate_comments_deleted == 1
+        assert summary.comments_updated == [7]
+        assert client.comments_deleted == [10]
+        assert [c["id"] for c in client.comments_by_issue[7]] == [20]
+
+    def test_remediation_keeps_label_when_comment_update_fails(self, tmp_path):
+        input_csv = _write_csv(
+            tmp_path / "new.csv",
+            ["html_url"],
+            [{"html_url": "https://github.com/ror-community/ror-updates/issues/8"}],
+        )
+        client = FakeGitHubClient(
+            labeled_issues={8},
+            comments_by_issue={8: [_bot_comment(500, f"{VALIDATION_COMMENT_MARKER}\nstale")]},
+            fail_on_comment_update={500},
+        )
+
+        summary = reconcile_validation_issues(
+            input_csvs=[input_csv],
+            report_dirs=[tmp_path / "empty_reports"],
+            client=client,
+        )
+
+        assert len(summary.errors) == 1
+        assert summary.remediated == []
+        # Label stays intact so the next run retries both the comment update and label removal.
+        assert 8 in client.labeled_issues
 
     def test_dry_run_makes_no_mutations(self, tmp_path):
         input_csv = _write_csv(
@@ -498,7 +776,10 @@ class TestStateMachineAndReconciliation:
                 "error_warning": "Error in 'status': Invalid value",
             }],
         )
-        client = FakeGitHubClient(labeled_issues={20})
+        client = FakeGitHubClient(
+            labeled_issues={20},
+            comments_by_issue={20: [_bot_comment(99, f"{VALIDATION_COMMENT_MARKER}\nold")]},
+        )
 
         summary = reconcile_validation_issues(
             input_csvs=[input_csv],
@@ -508,11 +789,14 @@ class TestStateMachineAndReconciliation:
         )
 
         assert summary.labeled == [10]
-        assert summary.commented == [10]
+        assert summary.comments_created == [10]
+        assert summary.comments_updated == [20]
         assert summary.remediated == [20]
         assert client.labels_added == []
         assert client.labels_removed == []
         assert client.comments_created == []
+        assert client.comments_updated == []
+        assert client.comments_deleted == []
 
     def test_per_issue_api_error_continues_and_records_error(self, tmp_path):
         input_csv = _write_csv(
@@ -551,7 +835,7 @@ class TestStateMachineAndReconciliation:
         assert len(summary.errors) == 1
         assert summary.errors[0][0] == 10
         assert summary.labeled == [11]
-        assert summary.commented == [11]
+        assert summary.comments_created == [11]
 
 
 class TestGitHubIssuesClient:
@@ -560,6 +844,32 @@ class TestGitHubIssuesClient:
             GitHubIssuesClient("bad-repo", "tok")
         with pytest.raises(ConfigurationError):
             GitHubIssuesClient("owner/repo", "")
+        with pytest.raises(ConfigurationError):
+            GitHubIssuesClient("owner/repo", "tok", bot_actor_id=0)
+
+    def test_default_actor_in_github_actions_skips_user_probe(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        session = MagicMock(spec=requests.Session)
+        with GitHubIssuesClient(
+            "o/r", "ghs_install_token", session=session, min_write_interval_seconds=0
+        ) as client:
+            assert client.bot_actor == DEFAULT_GHA_BOT
+        assert session.request.call_count == 0
+
+    def test_pat_actor_resolved_via_user_endpoint_outside_actions(self, monkeypatch):
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        session = MagicMock(spec=requests.Session)
+        session.request.return_value = _mock_response(
+            200, {"login": "ror-curator", "id": 12345, "type": "User"}
+        )
+        with GitHubIssuesClient(
+            "o/r", "ghp_personal_token", session=session, min_write_interval_seconds=0
+        ) as client:
+            assert client.bot_actor == BotActorIdentity(
+                login="ror-curator", user_id=12345, author_type="User"
+            )
+        assert session.request.call_count == 1
+        assert session.request.call_args.args[1] == "https://api.github.com/user"
 
     def test_list_open_issues_with_label_paginates_and_skips_prs(self):
         session = MagicMock(spec=requests.Session)
@@ -574,75 +884,207 @@ class TestGitHubIssuesClient:
             ),
             _mock_response(200, [{"number": 3}]),
         ]
-        client = GitHubIssuesClient("o/r", "tok", session=session)
+        client = GitHubIssuesClient("o/r", "ghs_tok", session=session, min_write_interval_seconds=0)
 
         result = client.list_open_issues_with_label("repair needed")
 
         assert result == {1, 3}
         assert session.request.call_count == 2
 
-    def test_remove_label_treats_404_as_idempotent(self):
+    def test_rejects_off_origin_and_non_monotonic_pagination_links(self):
         session = MagicMock(spec=requests.Session)
-        session.request.return_value = _mock_response(404, {"message": "Label does not exist"})
-        client = GitHubIssuesClient("o/r", "tok", session=session)
+        session.request.return_value = _mock_response(
+            200,
+            [{"number": 1}],
+            headers={"Link": '<https://evil.example/repos/o/r/issues?page=2>; rel="next"'},
+        )
+        client = GitHubIssuesClient("o/r", "ghs_tok", session=session, min_write_interval_seconds=0)
+        with pytest.raises(GitHubAPIError, match="off-origin"):
+            client.list_open_issues_with_label("repair needed")
 
+        session.request.return_value = _mock_response(
+            200,
+            [{"number": 1}],
+            headers={"Link": '<https://api.github.com/repos/o/r/issues?page=1>; rel="next"'},
+        )
+        with pytest.raises(GitHubAPIError, match="Non-monotonic"):
+            client.list_open_issues_with_label("repair needed")
+
+    def test_rate_limit_retries_429_and_secondary_403(self):
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            _mock_response(429, {"message": "rate limit"}, headers={"Retry-After": "0"}),
+            _mock_response(
+                403,
+                {"message": "You have exceeded a secondary rate limit"},
+                text="You have exceeded a secondary rate limit",
+                headers={"Retry-After": "0"},
+            ),
+            _mock_response(200, {"number": 5, "state": "open", "labels": []}),
+        ]
+        client = GitHubIssuesClient(
+            "o/r", "ghs_tok", session=session, min_write_interval_seconds=0, retry_base_seconds=0
+        )
+
+        issue = client.get_issue(5)
+        assert issue["number"] == 5
+        assert session.request.call_count == 3
+
+    def test_create_marker_comment_safely_avoids_duplicate_post_after_502(self):
+        desired = f"{VALIDATION_COMMENT_MARKER}\nExact body"
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            # Initial POST returns 502 even though GitHub created the comment
+            _mock_response(502, {"message": "Bad Gateway"}),
+            # Re-fetch sees the bot's comment already landed with the desired body
+            _mock_response(200, [_bot_comment(777, desired)]),
+        ]
+        client = GitHubIssuesClient(
+            "o/r", "ghs_tok", session=session, min_write_interval_seconds=0, retry_base_seconds=0
+        )
+
+        outcome = client.create_marker_comment_safely(42, desired)
+        assert outcome == "unchanged"
+        assert session.request.call_count == 2
+        assert session.request.call_args_list[0].args[0] == "POST"
+        assert session.request.call_args_list[1].args[0] == "GET"
+
+    def test_create_marker_comment_safely_patches_stale_landed_comment_after_502(self):
+        desired = f"{VALIDATION_COMMENT_MARKER}\nUpdated body"
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            _mock_response(502, {"message": "Bad Gateway"}),
+            _mock_response(200, [_bot_comment(777, f"{VALIDATION_COMMENT_MARKER}\nPartial body")]),
+            _mock_response(200, _bot_comment(777, desired)),
+        ]
+        client = GitHubIssuesClient(
+            "o/r", "ghs_tok", session=session, min_write_interval_seconds=0, retry_base_seconds=0
+        )
+
+        outcome = client.create_marker_comment_safely(42, desired)
+        assert outcome == "updated"
+        assert session.request.call_args_list[2].args[0] == "PATCH"
+        assert session.request.call_args_list[2].args[1].endswith("/issues/comments/777")
+
+    def test_update_and_delete_comment_endpoints_and_404_idempotency(self):
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            _mock_response(200, _bot_comment(88, "new")),
+            _mock_response(404, {"message": "Not Found"}),
+            _mock_response(404, {"message": "Label does not exist"}),
+        ]
+        client = GitHubIssuesClient("o/r", "ghs_tok", session=session, min_write_interval_seconds=0)
+
+        client.update_comment(88, "new")
+        client.delete_comment(88)
         client.remove_label(12, "repair needed")
 
-        url = session.request.call_args.args[1]
-        assert url.endswith("/repos/o/r/issues/12/labels/repair%20needed")
+        assert session.request.call_args_list[0].args[:2] == (
+            "PATCH",
+            "https://api.github.com/repos/o/r/issues/comments/88",
+        )
+        assert session.request.call_args_list[1].args[:2] == (
+            "DELETE",
+            "https://api.github.com/repos/o/r/issues/comments/88",
+        )
+        assert session.request.call_args_list[2].args[:2] == (
+            "DELETE",
+            "https://api.github.com/repos/o/r/issues/12/labels/repair%20needed",
+        )
 
-    def test_http_error_raises_github_api_error(self):
+    def test_http_error_raises_and_redacts_token(self):
+        secret = "ghs_super_secret_token_value"
         session = MagicMock(spec=requests.Session)
-        session.request.return_value = _mock_response(403, {"message": "Forbidden"})
-        client = GitHubIssuesClient("o/r", "tok", session=session)
+        session.request.return_value = _mock_response(
+            403, {"message": f"Forbidden for {secret}"}, text=f"Forbidden for {secret}"
+        )
+        client = GitHubIssuesClient("o/r", secret, session=session, min_write_interval_seconds=0)
 
         with pytest.raises(GitHubAPIError) as exc_info:
             client.add_label(12, "repair needed")
         assert exc_info.value.status_code == 403
+        assert secret not in str(exc_info.value)
 
 
-class TestCLIAndSummary:
-    def test_parse_args(self):
-        args = parse_args([
-            "--repo", "ror-community/ror-updates",
-            "--input-csv", "a.csv",
-            "--input-csv", "b.csv",
-            "--report-dir", "reports/a",
-            "--report-dir", "reports/b",
-            "--label", "repair needed",
+class TestCLI:
+    def test_parse_args_and_load_checked_issues(self, tmp_path):
+        csv1 = _write_csv(
+            tmp_path / "new.csv",
+            ["html_url"],
+            [{"html_url": "https://github.com/ror-community/ror-updates/issues/100"}],
+        )
+        csv2 = _write_csv(
+            tmp_path / "update.csv",
+            ["html_url"],
+            [{"html_url": "https://github.com/ror-community/ror-updates/issues/200"}],
+        )
+        parsed = parse_args([
+            "--input-csv", str(csv1),
+            "--input-csv", str(csv2),
+            "--report-dir", str(tmp_path),
+            "--bot-login", "github-actions[bot]",
+            "--bot-id", "41898282",
             "--dry-run",
         ])
-        assert args.repo == "ror-community/ror-updates"
-        assert args.input_csvs == [Path("a.csv"), Path("b.csv")]
-        assert args.report_dirs == [Path("reports/a"), Path("reports/b")]
-        assert args.label == DEFAULT_LABEL
-        assert args.dry_run is True
+        assert parsed.repo == DEFAULT_REPO
+        assert parsed.label == DEFAULT_LABEL
+        assert parsed.bot_login == "github-actions[bot]"
+        assert parsed.bot_id == 41898282
+        assert parsed.dry_run is True
+        assert load_checked_issues(parsed.input_csvs, DEFAULT_REPO) == {100, 200}
 
-    def test_main_requires_token(self, tmp_path, monkeypatch, capsys):
+    def test_main_missing_token_returns_error(self, tmp_path, monkeypatch, capsys):
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-        ret = main([
-            "--input-csv", str(tmp_path / "a.csv"),
-            "--report-dir", str(tmp_path / "r"),
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        csv1 = _write_csv(tmp_path / "new.csv", ["html_url"], [])
+        rc = main(["--input-csv", str(csv1), "--report-dir", str(tmp_path)])
+        assert rc == 1
+        assert "GitHub token is required" in capsys.readouterr().err
+
+    def test_main_writes_step_summary(self, tmp_path, monkeypatch):
+        csv1 = _write_csv(
+            tmp_path / "new.csv",
+            ["html_url"],
+            [{"html_url": "https://github.com/ror-community/ror-updates/issues/42"}],
+        )
+        report_dir = tmp_path / "reports"
+        _write_csv(
+            report_dir / "csv_validate_fields.csv",
+            ["issue_url", "ror_id", "error_warning"],
+            [{
+                "issue_url": "https://github.com/ror-community/ror-updates/issues/42",
+                "ror_id": "",
+                "error_warning": "Error in 'types': Invalid value",
+            }],
+        )
+        summary_file = tmp_path / "step_summary.md"
+        monkeypatch.setenv("GITHUB_TOKEN", "ghs_test_token")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+        fake = FakeGitHubClient()
+        monkeypatch.setattr(
+            "curation_validation.report_issues.GitHubIssuesClient",
+            lambda **kwargs: MagicMock(__enter__=lambda s: fake, __exit__=lambda *a: None),
+        )
+
+        rc = main([
+            "--input-csv", str(csv1),
+            "--report-dir", str(report_dir),
+            "--dry-run",
         ])
-        assert ret == 1
-        assert "GitHub token" in capsys.readouterr().err
 
-    def test_format_step_summary_contains_counts(self):
-        from curation_validation.report_issues import ReconciliationSummary
-
-        md = format_step_summary(
-            ReconciliationSummary(
-                checked_count=10,
-                issues_with_findings=2,
-                labeled=[1],
-                commented=[1, 2],
-                remediated=[3],
-                unchanged=[4],
+        assert rc == 0
+        summary_text = summary_file.read_text(encoding="utf-8")
+        assert "Nightly metadata QA reconciliation (dry run)" in summary_text
+        assert "#42" in summary_text
+        assert format_step_summary(
+            reconcile_validation_issues(
+                input_csvs=[csv1],
+                report_dirs=[report_dir],
+                client=fake,
+                dry_run=True,
             ),
-            label="repair needed",
+            label=DEFAULT_LABEL,
             dry_run=True,
         )
-        assert "(dry run)" in md
-        assert "| Issues validated | 10 |" in md
-        assert "#1, #2" in md
-        assert "#3" in md

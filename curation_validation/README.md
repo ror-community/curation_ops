@@ -140,10 +140,10 @@ Each validator produces a CSV report in the output directory. Files are named `{
 
 ## Reporting issues back to GitHub
 
-`curation-validation-report` reconciles CSV validation reports against GitHub issues for automated QA runs:
+`curation-validation-report` reconciles CSV validation reports against GitHub issues for automated QA runs using `github-actions[bot]` (`GITHUB_TOKEN: ${{ github.token }}`):
 
 ```bash
-GITHUB_TOKEN=ghp_... curation-validation-report \
+GITHUB_TOKEN="${{ github.token }}" curation-validation-report \
   --repo ror-community/ror-updates \
   --input-csv new_records_metadata.csv \
   --input-csv update_records_metadata.csv \
@@ -152,10 +152,10 @@ GITHUB_TOKEN=ghp_... curation-validation-report \
   --label "repair needed"
 ```
 
-- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`).
-- Adds the configured label (default `repair needed`) and posts a summary comment with an embedded SHA-256 fingerprint marker (`<!-- ror-validation-report fingerprint:... -->`) on issues with true findings.
-- Skips posting duplicate comments on repeated runs when the issue's findings have not changed (ignoring volatile row numbers and Decisions API probability drift), and posts a new comment if the set of findings changes.
-- Removes the label automatically when a validated issue passes with zero true findings.
+- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`) and skips closed issues.
+- Authenticates bot comments by GitHub actor identity (`github-actions[bot]`, user ID `41898282`, or `GET /user` when running locally with a PAT) combined with a fixed first-line marker (`<!-- ror-validation-report:v1 -->`), ignoring spoofed markers and never modifying third-party comments.
+- Adds the configured label (default `repair needed`) and maintains a single bot comment per issue: creates it on first failure, updates it in place via `PATCH` when findings change (ignoring volatile row numbers and Decisions API probability drift), cleans up any duplicate bot comments, and makes no writes when findings are unchanged.
+- Removes the label automatically when a validated issue passes with zero true findings and updates any existing bot comment in place to note that the issues are resolved.
 - Pass `--dry-run` to preview planned label and comment actions without modifying GitHub issues.
 
 ## Testing
