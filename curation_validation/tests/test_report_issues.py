@@ -404,13 +404,22 @@ class TestReportParsers:
         _write_csv(
             tmp_path / "csv_leading_trailing.csv",
             ["issue_url", "record_id", "field", "value", "issue"],
-            [{
-                "issue_url": "https://github.com/ror-community/ror-updates/issues/601",
-                "record_id": "",
-                "field": "links.type.website",
-                "value": "https://example.edu/",
-                "issue": "trailing",
-            }],
+            [
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/601",
+                    "record_id": "",
+                    "field": "links.type.website",
+                    "value": "https://example.edu/",
+                    "issue": "trailing",
+                },
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/601",
+                    "record_id": "",
+                    "field": "domains",
+                    "value": ".example.edu",
+                    "issue": "leading",
+                },
+            ],
         )
         _write_csv(
             tmp_path / "csv_unprintable_chars.csv",
@@ -444,6 +453,47 @@ class TestReportParsers:
             "Duplicate external IDs",
             "Duplicate domains",
         ]
+        lt_findings = [
+            f for f in collected[601]
+            if f.category == "Leading/trailing whitespace or punctuation"
+        ]
+        assert len(lt_findings) == 1
+        assert "`domains`" in lt_findings[0].message
+
+    def test_leading_trailing_excludes_websites_and_keeps_other_fields(self, tmp_path):
+        report = _write_csv(
+            tmp_path / "csv_leading_trailing.csv",
+            ["issue_url", "record_id", "field", "value", "issue"],
+            [
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/701",
+                    "record_id": "",
+                    "field": "links.type.website",
+                    "value": "https://example.org/",
+                    "issue": "trailing",
+                },
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/702",
+                    "record_id": "",
+                    "field": "domains",
+                    "value": ".ac.id",
+                    "issue": "leading",
+                },
+                {
+                    "issue_url": "https://github.com/ror-community/ror-updates/issues/703",
+                    "record_id": "",
+                    "field": "names.types.alias",
+                    "value": ".",
+                    "issue": "trailing",
+                },
+            ],
+        )
+
+        parsed = parse_report_file(report, expected_repo=DEFAULT_REPO)
+
+        assert set(parsed.keys()) == {702, 703}
+        assert "`domains`" in parsed[702][0].message
+        assert "`names.types.alias`" in parsed[703][0].message
 
 
 class TestBotCommentAuthentication:
