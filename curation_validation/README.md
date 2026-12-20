@@ -152,7 +152,7 @@ GITHUB_TOKEN="${{ github.token }}" curation-validation-report \
   --label "repair needed"
 ```
 
-- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`) and skips closed issues.
+- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`), excludes `links.type.website` rows in `csv_leading_trailing.csv`, and skips closed issues.
 - Authenticates bot comments by GitHub actor identity (`github-actions[bot]`, user ID `41898282`, or `GET /user` when running locally with a PAT) combined with a fixed first-line marker (`<!-- ror-validation-report:v1 -->`), ignoring spoofed markers and never modifying third-party comments.
 - Adds the configured label (default `repair needed`) and maintains a single bot comment per issue: creates it on first failure, updates it in place via `PATCH` when findings change (ignoring volatile row numbers and Decisions API probability drift), cleans up any duplicate bot comments, and makes no writes when findings are unchanged.
 - Removes the label automatically when a validated issue passes with zero true findings and updates any existing bot comment in place to note that the issues are resolved.

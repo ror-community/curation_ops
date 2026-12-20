@@ -2,8 +2,8 @@
 
 Reads input metadata CSVs (to identify every issue validated in the current run)
 and curation-validation CSV reports, filters out non-error warnings in
-csv_validate_fields.csv, and reconciles GitHub issue state idempotently as
-github-actions[bot]:
+csv_validate_fields.csv and website rows in csv_leading_trailing.csv, and
+reconciles GitHub issue state idempotently as github-actions[bot]:
 
 - Only comments authored by the verified bot actor carrying the fixed
   validation marker are recognized, updated, or deduplicated; third-party
@@ -47,6 +47,7 @@ GITHUB_ACTIONS_BOT_ID = 41898282
 VALIDATION_COMMENT_MARKER = "<!-- ror-validation-report:v1 -->"
 
 _TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+_IGNORED_LEADING_TRAILING_FIELDS = frozenset({"links.type.website"})
 _MAX_RATE_LIMIT_WAIT_SECONDS = 60.0
 _MAX_PAGINATION_PAGES = 50
 _ISSUE_URL_PATTERN = re.compile(
@@ -252,10 +253,12 @@ def _parse_leading_trailing(
 ) -> dict[int, list[IssueFinding]]:
     by_issue: dict[int, list[IssueFinding]] = defaultdict(list)
     for row in rows:
+        field_name = (row.get("field") or "").strip()
+        if field_name.lower() in _IGNORED_LEADING_TRAILING_FIELDS:
+            continue
         issue_num = parse_issue_number(row.get("issue_url", ""), expected_repo)
         if issue_num is None:
             continue
-        field_name = (row.get("field") or "").strip()
         value = row.get("value") or ""
         issue_kind = (row.get("issue") or "").strip()
         display = f"`{field_name}` has {issue_kind} whitespace or punctuation: `{value}`"
