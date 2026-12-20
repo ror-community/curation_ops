@@ -211,3 +211,87 @@ class TestGeonamesCheckedBeforeDataLoad:
         finally:
             VALIDATORS.clear()
         assert "Skipping fake-geonames-data" in capsys.readouterr().err
+
+
+class CapturingDecisionsValidator(BaseValidator):
+    name = "capturing-decisions"
+    supported_formats = {"csv"}
+    output_filename = "capturing_decisions.csv"
+    output_fields = ["error"]
+
+    def __init__(self):
+        self.seen_client = None
+        self.seen_threshold = None
+
+    def run(self, ctx: ValidatorContext) -> list[dict]:
+        self.seen_client = ctx.decisions_client
+        self.seen_threshold = ctx.decision_threshold
+        return []
+
+
+class TestDecisionsClientWiring:
+    def _csv(self, tmp_path):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("a,b\n1,2\n")
+        return csv_file
+
+    def test_standalone_by_default_even_with_env_key(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-env-should-not-auto-bind")
+        validator = CapturingDecisionsValidator()
+        VALIDATORS.clear()
+        register_validator(validator)
+        try:
+            run_validators(
+                csv_file=self._csv(tmp_path), json_dir=None,
+                output_dir=tmp_path / "out", data_dump_path=None,
+                geonames_user=None, tests=["capturing-decisions"],
+            )
+            assert validator.seen_client is None
+            assert validator.seen_threshold is None
+        finally:
+            VALIDATORS.clear()
+
+    def test_creates_and_closes_decisions_client_from_api_key(self, tmp_path):
+        validator = CapturingDecisionsValidator()
+        VALIDATORS.clear()
+        register_validator(validator)
+        try:
+            run_validators(
+                csv_file=self._csv(tmp_path), json_dir=None,
+                output_dir=tmp_path / "out", data_dump_path=None,
+                geonames_user=None, tests=["capturing-decisions"],
+                openai_api_key="sk-test-key",
+                decisions_model="gpt-6-luna",
+                decision_threshold=0.7,
+            )
+            assert validator.seen_client is not None
+            assert validator.seen_client.api_key == "sk-test-key"
+            assert validator.seen_client.model == "gpt-6-luna"
+            assert validator.seen_threshold == 0.7
+        finally:
+            VALIDATORS.clear()
+
+    def test_uses_injected_decisions_client(self, tmp_path):
+        validator = CapturingDecisionsValidator()
+        injected = object()
+        VALIDATORS.clear()
+        register_validator(validator)
+        try:
+            run_validators(
+                csv_file=self._csv(tmp_path), json_dir=None,
+                output_dir=tmp_path / "out", data_dump_path=None,
+                geonames_user=None, tests=["capturing-decisions"],
+                decisions_client=injected,
+            )
+            assert validator.seen_client is injected
+        finally:
+            VALIDATORS.clear()
+
+    def test_invalid_threshold_raises_configuration_error(self, tmp_path):
+        with pytest.raises(ConfigurationError, match="decision_threshold"):
+            run_validators(
+                csv_file=self._csv(tmp_path), json_dir=None,
+                output_dir=tmp_path / "out", data_dump_path=None,
+                geonames_user=None, tests=["all"],
+                decision_threshold=1.5,
+            )

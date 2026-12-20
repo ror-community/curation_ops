@@ -720,8 +720,8 @@ class TestValidatorsRequiringDataSource:
             json_dir=None,
             output_dir=output_dir,
             data_dump_path=str(data_dump),
-            geonames_user=None,
-            tests=["duplicate-external-ids", "duplicate-urls"],
+            geonames_user="testuser",
+            tests=["duplicate-external-ids", "production-duplicates"],
         )
 
     def test_data_source_validators_detect_overlap(self, tmp_path):
@@ -765,10 +765,14 @@ class TestValidatorsRequiringDataSource:
         assert len(rows) > 0
         assert any("Q99999" in r.get("overlapping_external_id", "") for r in rows)
 
-    def test_duplicate_urls_detects_overlap(self, tmp_path):
+    def test_duplicate_urls_validator_consolidated_into_production_duplicates(self):
+        assert "duplicate-urls" not in VALIDATORS
+        assert "production-duplicates" in VALIDATORS
+
+    def test_production_duplicates_detects_url_and_name_overlap_standalone(self, tmp_path):
         csv_content = (
-            "id,names.types.ror_display,links.type.website\n"
-            ",New University*en,https://duplicate.edu\n"
+            "id,html_url,names.types.ror_display,links.type.website,locations.geonames_id\n"
+            ",https://github.com/org/issues/1,New University*en,https://duplicate.edu,5128581\n"
         )
         csv_file = make_csv(tmp_path, content=csv_content)
 
@@ -776,10 +780,24 @@ class TestValidatorsRequiringDataSource:
         data_dump.write_text(json.dumps([
             {
                 "id": "https://ror.org/existing1",
+                "status": "active",
                 "names": [{"value": "Existing Org", "types": ["ror_display"]}],
                 "links": [{"type": "website", "value": "https://duplicate.edu"}],
+                "locations": [
+                    {"geonames_id": 5128581, "geonames_details": {"country_code": "US"}}
+                ],
                 "external_ids": [],
-            }
+            },
+            {
+                "id": "https://ror.org/existing2",
+                "status": "active",
+                "names": [{"value": "New University", "types": ["ror_display"]}],
+                "links": [{"type": "website", "value": "https://other.edu"}],
+                "locations": [
+                    {"geonames_id": 5128581, "geonames_details": {"country_code": "US"}}
+                ],
+                "external_ids": [],
+            },
         ]))
 
         output_dir = tmp_path / "out"
@@ -789,15 +807,87 @@ class TestValidatorsRequiringDataSource:
             json_dir=None,
             output_dir=output_dir,
             data_dump_path=str(data_dump),
-            geonames_user=None,
-            tests=["duplicate-urls"],
+            geonames_user="testuser",
+            tests=["production-duplicates"],
         )
 
-        expected_file = output_dir / "csv_duplicate_urls.csv"
+        expected_file = output_dir / "csv_production_duplicates.csv"
         assert expected_file.exists()
         rows = read_output_csv(expected_file)
-        assert len(rows) > 0
-        assert any("duplicate.edu" in r.get("csv_url", "") for r in rows)
+        assert len(rows) == 2
+        by_id = {r["matched_ror_id"]: r for r in rows}
+        assert by_id["https://ror.org/existing1"]["match_type"] == "url"
+        assert by_id["https://ror.org/existing1"]["input_url"] == "https://duplicate.edu"
+        assert by_id["https://ror.org/existing2"]["match_type"] == "name"
+        assert by_id["https://ror.org/existing2"]["match_ratio"] == "100"
+        assert all(r["duplicate_probability"] == "" for r in rows)
+
+    def test_production_duplicates_filters_false_positives_with_decisions_api(self, tmp_path):
+        from curation_validation.core.decisions import (
+            DecisionResponse,
+            DecisionUsage,
+            PredicateAnswer,
+        )
+
+        class StubDecisionsClient:
+            def decide_batch(self, requests_list):
+                return [
+                    DecisionResponse(
+                        model="gpt-6-luna",
+                        answers=(
+                            PredicateAnswer(name="candidate_0", probability=0.05),
+                            PredicateAnswer(name="candidate_1", probability=0.94),
+                        ),
+                        usage=DecisionUsage(input_tokens=80, total_tokens=80),
+                    )
+                ]
+
+        csv_content = (
+            "id,html_url,names.types.ror_display,links.type.website,locations.geonames_id\n"
+            ",https://github.com/org/issues/1,New University*en,https://duplicate.edu,5128581\n"
+        )
+        csv_file = make_csv(tmp_path, content=csv_content)
+
+        data_dump = tmp_path / "dump.json"
+        data_dump.write_text(json.dumps([
+            {
+                "id": "https://ror.org/existing1",
+                "status": "active",
+                "names": [{"value": "Parent Portal Org", "types": ["ror_display"]}],
+                "links": [{"type": "website", "value": "https://duplicate.edu"}],
+                "locations": [
+                    {"geonames_id": 5128581, "geonames_details": {"country_code": "US"}}
+                ],
+            },
+            {
+                "id": "https://ror.org/existing2",
+                "status": "active",
+                "names": [{"value": "New University", "types": ["ror_display"]}],
+                "links": [{"type": "website", "value": "https://other.edu"}],
+                "locations": [
+                    {"geonames_id": 5128581, "geonames_details": {"country_code": "US"}}
+                ],
+            },
+        ]))
+
+        output_dir = tmp_path / "out"
+
+        run_validators(
+            csv_file=csv_file,
+            json_dir=None,
+            output_dir=output_dir,
+            data_dump_path=str(data_dump),
+            geonames_user="testuser",
+            tests=["production-duplicates"],
+            decisions_client=StubDecisionsClient(),
+        )
+
+        expected_file = output_dir / "csv_production_duplicates.csv"
+        assert expected_file.exists()
+        rows = read_output_csv(expected_file)
+        assert len(rows) == 1
+        assert rows[0]["matched_ror_id"] == "https://ror.org/existing2"
+        assert rows[0]["duplicate_probability"] == "0.94"
 
 
 class TestValidatorsRequiringGeonames:
@@ -875,6 +965,125 @@ class TestInReleaseDuplicates:
         assert expected_file.exists()
         rows = read_output_csv(expected_file)
         assert len(rows) > 0
+        assert all(r["duplicate_probability"] == "" for r in rows)
+
+    def test_in_release_duplicates_filters_csv_with_decisions_api(self, tmp_path):
+        from curation_validation.core.decisions import (
+            DecisionResponse,
+            DecisionUsage,
+            PredicateAnswer,
+        )
+
+        class StubInReleaseDecisionsClient:
+            def decide_batch(self, requests_list):
+                return [
+                    DecisionResponse(
+                        model="gpt-6-luna",
+                        answers=(
+                            PredicateAnswer(name="pair_0_1", probability=0.95),
+                            PredicateAnswer(name="pair_0_2", probability=0.05),
+                        ),
+                        usage=DecisionUsage(input_tokens=60, total_tokens=60),
+                    ),
+                    DecisionResponse(
+                        model="gpt-6-luna",
+                        answers=(
+                            PredicateAnswer(name="pair_1_2", probability=0.04),
+                        ),
+                        usage=DecisionUsage(input_tokens=40, total_tokens=40),
+                    ),
+                ]
+
+        csv_content = (
+            "id,html_url,names.types.ror_display,links.type.website,names.types.alias,names.types.label\n"
+            ",https://github.com/org/1,University of Testing*en,https://testing.edu,,\n"
+            ",https://github.com/org/2,University of Testing*de,https://testing.edu,,\n"
+            ",https://github.com/org/3,Testing Hospital*en,https://testing.edu/hospital,,\n"
+        )
+        csv_file = make_csv(tmp_path, content=csv_content)
+        output_dir = tmp_path / "out"
+
+        run_validators(
+            csv_file=csv_file,
+            json_dir=None,
+            output_dir=output_dir,
+            data_dump_path=None,
+            geonames_user=None,
+            tests=["in-release-duplicates"],
+            decisions_client=StubInReleaseDecisionsClient(),
+        )
+
+        expected_file = output_dir / "csv_in_release_duplicates.csv"
+        assert expected_file.exists()
+        rows = read_output_csv(expected_file)
+        assert len(rows) == 2
+        assert all(r["record2_display_name"] == "University of Testing*de" for r in rows)
+        assert all(r["duplicate_probability"] == "0.95" for r in rows)
+
+
+class TestAddressValidationIntegration:
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_address_validation_filters_csv_with_decisions_api_and_runs_standalone(
+        self, mock_geo, tmp_path
+    ):
+        from curation_validation.core.decisions import (
+            DecisionResponse,
+            DecisionUsage,
+            PredicateAnswer,
+        )
+
+        mock_geo.side_effect = lambda gid, user: {
+            "2867714": ("München", "Germany"),
+            "4887398": ("Chicago", "United States"),
+        }[gid]
+
+        csv_content = (
+            "id,html_url,names.types.ror_display,locations.geonames_id,city,country\n"
+            ",https://github.com/org/1,Munich Org*en,2867714,Munich,Germany\n"
+            ",https://github.com/org/2,Boston Org*en,4887398,Boston,United States\n"
+        )
+        csv_file = make_csv(tmp_path, content=csv_content)
+
+        # Standalone mode keeps both exact-string mismatches.
+        out_standalone = tmp_path / "out_standalone"
+        run_validators(
+            csv_file=csv_file,
+            json_dir=None,
+            output_dir=out_standalone,
+            data_dump_path=None,
+            geonames_user="testuser",
+            tests=["address-validation"],
+        )
+        standalone_rows = read_output_csv(out_standalone / "csv_address_discrepancies.csv")
+        assert len(standalone_rows) == 2
+        assert all(r["discrepancy_probability"] == "" for r in standalone_rows)
+
+        # Decisions API mode filters out Munich/München and keeps Boston/Chicago.
+        class StubAddressDecisionsClient:
+            def decide(self, input, questions, **kwargs):
+                return DecisionResponse(
+                    model="gpt-6-luna",
+                    answers=(
+                        PredicateAnswer(name="mismatch_0", probability=0.02),
+                        PredicateAnswer(name="mismatch_1", probability=0.98),
+                    ),
+                    usage=DecisionUsage(input_tokens=50, total_tokens=50),
+                )
+
+        out_decisions = tmp_path / "out_decisions"
+        run_validators(
+            csv_file=csv_file,
+            json_dir=None,
+            output_dir=out_decisions,
+            data_dump_path=None,
+            geonames_user="testuser",
+            tests=["address-validation"],
+            decisions_client=StubAddressDecisionsClient(),
+        )
+        filtered_rows = read_output_csv(out_decisions / "csv_address_discrepancies.csv")
+        assert len(filtered_rows) == 1
+        assert filtered_rows[0]["ror_display_name"] == "Boston Org*en"
+        assert filtered_rows[0]["discrepancy_probability"] == "0.98"
 
 
 class TestUnprintableCharsIntegration:

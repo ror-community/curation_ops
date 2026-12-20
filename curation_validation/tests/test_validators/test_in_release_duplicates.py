@@ -4,9 +4,20 @@ from pathlib import Path
 
 import pytest
 
+from curation_validation.core.decisions import (
+    DecisionRequest,
+    DecisionResponse,
+    DecisionUsage,
+    PredicateAnswer,
+    RefusalAnswer,
+)
+from curation_validation.core.loader import DataSource
 from curation_validation.validators.base import ValidatorContext
 from curation_validation.validators.in_release_duplicates import (
+    DECISIONS_PROMPT_CACHE_KEY,
+    DEFAULT_DECISION_THRESHOLD,
     InReleaseDuplicatesValidator,
+    filter_in_release_duplicates_with_decisions,
     parse_csv_record,
     parse_json_record,
     check_url_matches,
@@ -17,7 +28,13 @@ from curation_validation.validators.in_release_duplicates import (
 )
 
 
-def _make_json_ctx(tmp_path, records):
+def _make_json_ctx(
+    tmp_path,
+    records,
+    decisions_client=None,
+    decision_threshold=None,
+    data_source=None,
+):
     json_dir = tmp_path / "json"
     json_dir.mkdir(parents=True, exist_ok=True)
     for i, record in enumerate(records):
@@ -28,12 +45,20 @@ def _make_json_ctx(tmp_path, records):
         csv_file=None,
         json_dir=json_dir,
         output_dir=tmp_path / "output",
-        data_source=None,
+        data_source=data_source,
         geonames_user=None,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
 
-def _make_csv_ctx(tmp_path, rows):
+def _make_csv_ctx(
+    tmp_path,
+    rows,
+    decisions_client=None,
+    decision_threshold=None,
+    data_source=None,
+):
     csv_file = tmp_path / "input.csv"
     if not rows:
         csv_file.write_text("", encoding="utf-8")
@@ -47,8 +72,10 @@ def _make_csv_ctx(tmp_path, rows):
         csv_file=csv_file,
         json_dir=None,
         output_dir=tmp_path / "output",
-        data_source=None,
+        data_source=data_source,
         geonames_user=None,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
 
@@ -112,6 +139,7 @@ class TestInReleaseDuplicatesValidatorMetadata:
             "record2_url",
             "match_type",
             "similarity_score",
+            "duplicate_probability",
         ]
         assert v.output_fields == expected
 
@@ -875,3 +903,194 @@ class TestFindDuplicatesMatchesReference:
         results = find_duplicates(parsed)
         assert results == _reference_find_duplicates(parsed)
         assert len(results) == 1
+
+
+class FakeInReleaseDecisionsClient:
+    """In-memory DecisionsClient double keyed by (record1_display_name, record2_display_name)."""
+
+    def __init__(self, outcomes: dict[tuple[str, str], float | str]):
+        self.outcomes = outcomes
+        self.received_requests: list[DecisionRequest] = []
+
+    def decide_batch(self, requests_list):
+        self.received_requests.extend(requests_list)
+        responses = []
+        for req in requests_list:
+            rec1_name = req.input[1].content[1].data.get("names", {}).get("ror_display", "")
+            answers = []
+            for q in req.questions:
+                rec2_name = q.instructions[1].data.get("names", {}).get("ror_display", "")
+                outcome = self.outcomes.get((rec1_name, rec2_name), 0.0)
+                if outcome == "refusal":
+                    answers.append(RefusalAnswer(name=q.name))
+                else:
+                    answers.append(PredicateAnswer(name=q.name, probability=float(outcome)))
+            responses.append(
+                DecisionResponse(
+                    model="gpt-6-luna",
+                    answers=tuple(answers),
+                    usage=DecisionUsage(input_tokens=60, total_tokens=60),
+                )
+            )
+        return responses
+
+
+class TestInReleaseDuplicatesDecisionsAPI:
+    def test_filters_false_positives_and_evaluates_each_pair_once(self, tmp_path):
+        rows = [
+            {
+                "html_url": "https://github.com/org/issues/1",
+                "names.types.ror_display": "University of Testing*en",
+                "names.types.alias": "",
+                "names.types.label": "",
+                "links.type.website": "https://testing.edu",
+                "city": "Boston",
+                "country": "United States",
+                "locations.geonames_id": "4930956",
+            },
+            {
+                "html_url": "https://github.com/org/issues/2",
+                "names.types.ror_display": "University of Testing*en",
+                "names.types.alias": "",
+                "names.types.label": "",
+                "links.type.website": "https://www.testing.edu",
+                "city": "Boston",
+                "country": "United States",
+                "locations.geonames_id": "4930956",
+            },
+            {
+                "html_url": "https://github.com/org/issues/3",
+                "names.types.ror_display": "Testing Medical School*en",
+                "names.types.alias": "",
+                "names.types.label": "",
+                "links.type.website": "https://testing.edu/med",
+                "city": "Boston",
+                "country": "United States",
+                "locations.geonames_id": "4930956",
+            },
+        ]
+        client = FakeInReleaseDecisionsClient({
+            ("University of Testing", "University of Testing"): 0.98,
+            ("University of Testing", "Testing Medical School"): 0.06,
+        })
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=client)
+
+        results = InReleaseDuplicatesValidator().run(ctx)
+
+        # Pair (0, 1) matched both URL and name, yet is only questioned once;
+        # pairs (0, 1) and (0, 2) batch into 1 request for anchor 0, and (1, 2) is 1 request for anchor 1.
+        assert len(client.received_requests) == 2
+        assert client.received_requests[0].prompt_cache_key == DECISIONS_PROMPT_CACHE_KEY
+        assert len(client.received_requests[0].questions) == 2
+        assert len(client.received_requests[1].questions) == 1
+        # Verify full CSV record context is sent in JSON payloads.
+        assert client.received_requests[0].input[1].content[1].data["locations"][0]["city"] == "Boston"
+        # Both URL and exact-name findings for true duplicate pair (0, 1) survive;
+        # false positive pairs (0, 2) and (1, 2) are filtered out.
+        assert len(results) == 2
+        assert {r["match_type"] for r in results} == {"url", "name_exact"}
+        assert all(r["duplicate_probability"] == 0.98 for r in results)
+
+    def test_json_filtering_and_threshold_override(self, tmp_path):
+        records = [
+            _json_record("Northwestern Testing Lab", "https://lab.example.org/nw"),
+            _json_record("Northeastern Testing Lab", "https://lab.example.org/ne"),
+        ]
+        client = FakeInReleaseDecisionsClient({
+            ("Northwestern Testing Lab", "Northeastern Testing Lab"): 0.65,
+        })
+
+        ctx_default = _make_json_ctx(tmp_path, records, decisions_client=client)
+        results_default = InReleaseDuplicatesValidator().run(ctx_default)
+        assert len(results_default) >= 1
+        assert all(r["duplicate_probability"] == 0.65 for r in results_default)
+
+        ctx_strict = _make_json_ctx(
+            tmp_path, records, decisions_client=client, decision_threshold=0.8
+        )
+        assert InReleaseDuplicatesValidator().run(ctx_strict) == []
+
+    def test_refusal_kept_fail_open_and_logged(self, tmp_path, caplog):
+        records = [
+            _json_record("Org Alpha", "https://shared.org"),
+            _json_record("Org Beta", "https://shared.org"),
+        ]
+        client = FakeInReleaseDecisionsClient({("Org Alpha", "Org Beta"): "refusal"})
+        ctx = _make_json_ctx(tmp_path, records, decisions_client=client)
+
+        results = InReleaseDuplicatesValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["duplicate_probability"] == "refusal"
+        assert "refused" in caplog.text.lower()
+
+    def test_no_candidates_makes_no_decisions_api_calls(self, tmp_path):
+        records = [
+            _json_record("University of Oxford", "https://oxford.ac.uk"),
+            _json_record("Tokyo Institute of Technology", "https://titech.ac.jp"),
+        ]
+        client = FakeInReleaseDecisionsClient({})
+        ctx = _make_json_ctx(tmp_path, records, decisions_client=client)
+
+        assert InReleaseDuplicatesValidator().run(ctx) == []
+        assert client.received_requests == []
+
+    def test_enriches_csv_location_when_data_source_loaded(self, tmp_path):
+        ds = DataSource([
+            {
+                "id": "https://ror.org/anchor",
+                "locations": [
+                    {
+                        "geonames_id": 5128581,
+                        "geonames_details": {
+                            "name": "New York",
+                            "country_name": "United States",
+                            "country_code": "US",
+                        },
+                    }
+                ],
+            }
+        ])
+        rows = [
+            {
+                "names.types.ror_display": "Same Org*en",
+                "names.types.alias": "",
+                "names.types.label": "",
+                "links.type.website": "https://same.org",
+                "locations.geonames_id": "5128581",
+            },
+            {
+                "names.types.ror_display": "Same Org*en",
+                "names.types.alias": "",
+                "names.types.label": "",
+                "links.type.website": "https://same.org",
+                "locations.geonames_id": "5128581",
+            },
+        ]
+        client = FakeInReleaseDecisionsClient({("Same Org", "Same Org"): 0.95})
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=client, data_source=ds)
+
+        results = InReleaseDuplicatesValidator().run(ctx)
+
+        assert len(results) == 2
+        loc = client.received_requests[0].input[1].content[1].data["locations"][0]
+        assert loc["city"] == "New York"
+        assert loc["country_code"] == "US"
+
+    def test_standalone_populates_empty_probability(self, tmp_path):
+        records = [
+            _json_record("Org A", "https://example.com"),
+            _json_record("Org B", "https://example.com"),
+        ]
+        ctx = _make_json_ctx(tmp_path, records, decisions_client=None)
+
+        results = InReleaseDuplicatesValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["duplicate_probability"] == ""
+
+    def test_invalid_threshold_raises(self):
+        client = FakeInReleaseDecisionsClient({})
+        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+            filter_in_release_duplicates_with_decisions([], [], client, threshold=1.2)
+        assert DEFAULT_DECISION_THRESHOLD == 0.5
