@@ -39,6 +39,7 @@ Repository = "https://github.com/ror-community/curation_ops"
 
 [project.scripts]
 curation-validation = "curation_validation.cli:main"
+curation-validation-report = "curation_validation.report_issues:main"
 
 [project.optional-dependencies]
 dev = [

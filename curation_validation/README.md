@@ -83,7 +83,7 @@ curation-validation -c records.csv -d /path/to/ror-data.zip -o reports/
 
 | Name | Formats | Requires | Description |
 |------|---------|----------|-------------|
-| `input-file-structure` | csv | | Validates CSV column names, required fields, and update action syntax |
+| `input_file_structure` | csv | | Validates CSV column names, required fields, and update action syntax |
 | `validate_fields` | csv, json | | Checks field values against expected formats and patterns |
 | `leading_trailing` | csv, json | | Detects leading/trailing whitespace or punctuation |
 | `unprintable-chars` | csv, json | | Finds non-printable characters in field values |
@@ -137,6 +137,26 @@ with DecisionsClient.from_env() as client:
 ## Output
 
 Each validator produces a CSV report in the output directory. Files are named `{format}_{validator}.csv` (e.g., `csv_validate_fields.csv`) or `{validator}.csv` for validators that operate on both formats together. Reports are only written when issues are found.
+
+## Reporting issues back to GitHub
+
+`curation-validation-report` reconciles CSV validation reports against GitHub issues for automated QA runs:
+
+```bash
+GITHUB_TOKEN=ghp_... curation-validation-report \
+  --repo ror-community/ror-updates \
+  --input-csv new_records_metadata.csv \
+  --input-csv update_records_metadata.csv \
+  --report-dir reports/new_records_metadata \
+  --report-dir reports/update_records_metadata \
+  --label "repair needed"
+```
+
+- Excludes non-error warnings in `csv_validate_fields.csv` (rows starting with `Warning`).
+- Adds the configured label (default `repair needed`) and posts a summary comment with an embedded SHA-256 fingerprint marker (`<!-- ror-validation-report fingerprint:... -->`) on issues with true findings.
+- Skips posting duplicate comments on repeated runs when the issue's findings have not changed (ignoring volatile row numbers and Decisions API probability drift), and posts a new comment if the set of findings changes.
+- Removes the label automatically when a validated issue passes with zero true findings.
+- Pass `--dry-run` to preview planned label and comment actions without modifying GitHub issues.
 
 ## Testing
 
