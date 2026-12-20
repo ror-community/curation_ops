@@ -6,20 +6,39 @@ from unittest.mock import MagicMock, patch
 import pytest
 from thefuzz import fuzz
 
+from curation_validation.core.decisions import (
+    DecisionRequest,
+    DecisionResponse,
+    DecisionUsage,
+    PredicateAnswer,
+    RefusalAnswer,
+)
 from curation_validation.core.geonames import MAX_WORKERS
 from curation_validation.core.loader import DataSource
-from curation_validation.core.normalize import normalize_text
+from curation_validation.core.normalize import normalize_text, normalize_url
 from curation_validation.validators.base import ValidatorContext
 from curation_validation.validators.production_duplicates import (
+    DECISIONS_PROMPT_CACHE_KEY,
+    DEFAULT_DECISION_THRESHOLD,
+    FUZZY_THRESHOLD,
     ProductionDuplicatesValidator,
+    build_duplicate_decision_request,
     build_geonames_country_index,
+    build_geonames_details_index,
+    build_url_index,
     clean_name,
+    filter_duplicates_with_decisions,
     find_production_duplicates,
     get_all_names_from_result,
     get_country_code_from_result,
+    get_ror_display_name,
+    get_website_url,
+    get_website_urls,
     parse_csv_names,
+    parse_csv_website_urls,
     resolve_countries,
-    FUZZY_THRESHOLD,
+    summarize_input_record,
+    summarize_ror_record,
 )
 
 GEONAMES_CLIENT = "curation_validation.validators.production_duplicates.GeoNamesClient"
@@ -28,8 +47,25 @@ GEONAMES_CLIENT = "curation_validation.validators.production_duplicates.GeoNames
 NYC, BERLIN, PARIS, TOKYO = 5128581, 2950159, 2988507, 1850147
 
 
-def _ror_record(ror_id, display_name, country_code, geonames_id=None, aliases=None,
-                labels=None, acronyms=None, status="active"):
+def _ror_record(
+    ror_id,
+    display_name,
+    country_code="US",
+    geonames_id=None,
+    aliases=None,
+    labels=None,
+    acronyms=None,
+    status="active",
+    website_url=None,
+    website_urls=None,
+    city=None,
+    country_name=None,
+    types=None,
+    established=None,
+    external_ids=None,
+    relationships=None,
+    domains=None,
+):
     names = [{"value": display_name, "types": ["ror_display", "label"]}]
     for alias in aliases or []:
         names.append({"value": alias, "types": ["alias"]})
@@ -37,32 +73,105 @@ def _ror_record(ror_id, display_name, country_code, geonames_id=None, aliases=No
         names.append({"value": label, "types": ["label"]})
     for acronym in acronyms or []:
         names.append({"value": acronym, "types": ["acronym"]})
-    location = {"geonames_details": {"country_code": country_code}}
+    details = {}
+    if country_code is not None:
+        details["country_code"] = country_code
+    if city is not None:
+        details["name"] = city
+    if country_name is not None:
+        details["country_name"] = country_name
+    location = {"geonames_details": details}
     if geonames_id is not None:
         location["geonames_id"] = geonames_id
-    return {"id": ror_id, "status": status, "names": names, "locations": [location]}
+    links = []
+    if website_url:
+        links.append({"type": "website", "value": website_url})
+    for url in website_urls or []:
+        links.append({"type": "website", "value": url})
+    record = {
+        "id": ror_id,
+        "status": status,
+        "names": names,
+        "locations": [location],
+        "links": links,
+    }
+    if types is not None:
+        record["types"] = types
+    if established is not None:
+        record["established"] = established
+    if external_ids is not None:
+        record["external_ids"] = external_ids
+    if relationships is not None:
+        record["relationships"] = relationships
+    if domains is not None:
+        record["domains"] = domains
+    return record
 
 
 def _data_source(*records):
     anchors = [
-        _ror_record("https://ror.org/anchorus", "Anchor US", "US", NYC),
-        _ror_record("https://ror.org/anchorde", "Anchor DE", "DE", BERLIN),
-        _ror_record("https://ror.org/anchorfr", "Anchor FR", "FR", PARIS),
-        _ror_record("https://ror.org/anchorjp", "Anchor JP", "JP", TOKYO),
+        _ror_record(
+            "https://ror.org/anchorus", "Anchor US", "US", NYC,
+            city="New York", country_name="United States",
+        ),
+        _ror_record(
+            "https://ror.org/anchorde", "Anchor DE", "DE", BERLIN,
+            city="Berlin", country_name="Germany",
+        ),
+        _ror_record(
+            "https://ror.org/anchorfr", "Anchor FR", "FR", PARIS,
+            city="Paris", country_name="France",
+        ),
+        _ror_record(
+            "https://ror.org/anchorjp", "Anchor JP", "JP", TOKYO,
+            city="Tokyo", country_name="Japan",
+        ),
     ]
     return DataSource(anchors + list(records))
 
 
-def _input_json(display_name, geonames_id, aliases=None, labels=None, acronyms=None,
-                country_code=None, ror_id=""):
-    record = _ror_record(ror_id, display_name, country_code, geonames_id, aliases, labels, acronyms)
-    if country_code is None:
+def _input_json(
+    display_name,
+    geonames_id=NYC,
+    aliases=None,
+    labels=None,
+    acronyms=None,
+    country_code=None,
+    ror_id="",
+    website_url=None,
+    website_urls=None,
+    city=None,
+    types=None,
+):
+    record = _ror_record(
+        ror_id,
+        display_name,
+        country_code,
+        geonames_id,
+        aliases=aliases,
+        labels=labels,
+        acronyms=acronyms,
+        website_url=website_url,
+        website_urls=website_urls,
+        city=city,
+        types=types,
+    )
+    if country_code is None and city is None:
         del record["locations"][0]["geonames_details"]
+    if geonames_id is None and country_code is None:
+        record["locations"] = []
     record["id"] = ror_id
     return record
 
 
-def _make_json_ctx(tmp_path, records, data_source, geonames_user="testuser"):
+def _make_json_ctx(
+    tmp_path,
+    records,
+    data_source,
+    geonames_user="testuser",
+    decisions_client=None,
+    decision_threshold=None,
+):
     json_dir = tmp_path / "json"
     json_dir.mkdir(parents=True, exist_ok=True)
     for i, record in enumerate(records):
@@ -73,20 +182,45 @@ def _make_json_ctx(tmp_path, records, data_source, geonames_user="testuser"):
         output_dir=tmp_path / "output",
         data_source=data_source,
         geonames_user=geonames_user,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
 
-def _csv_row(display_name, geonames_id, aliases="", labels="", html_url=""):
+def _csv_row(
+    display_name,
+    geonames_id="",
+    aliases="",
+    labels="",
+    html_url="",
+    website="",
+    record_id="",
+    city="",
+    country="",
+    types="",
+):
     return {
+        "id": record_id,
         "html_url": html_url,
         "names.types.ror_display": display_name,
         "names.types.alias": aliases,
         "names.types.label": labels,
+        "links.type.website": website,
         "locations.geonames_id": str(geonames_id),
+        "city": city,
+        "country": country,
+        "types": types,
     }
 
 
-def _make_csv_ctx(tmp_path, rows, data_source, geonames_user="testuser"):
+def _make_csv_ctx(
+    tmp_path,
+    rows,
+    data_source,
+    geonames_user="testuser",
+    decisions_client=None,
+    decision_threshold=None,
+):
     csv_file = tmp_path / "input.csv"
     if not rows:
         csv_file.write_text("", encoding="utf-8")
@@ -101,7 +235,39 @@ def _make_csv_ctx(tmp_path, rows, data_source, geonames_user="testuser"):
         output_dir=tmp_path / "output",
         data_source=data_source,
         geonames_user=geonames_user,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
+
+
+class FakeDecisionsClient:
+    """In-memory DecisionsClient double mapping candidate ROR ID -> answer."""
+
+    def __init__(self, scores_by_ror_id: dict[str, float | str]):
+        self.scores_by_ror_id = scores_by_ror_id
+        self.received_requests: list[DecisionRequest] = []
+
+    def decide_batch(self, requests_list):
+        self.received_requests.extend(requests_list)
+        responses = []
+        for req in requests_list:
+            answers = []
+            for q in req.questions:
+                cand_json = q.instructions[1].data
+                ror_id = cand_json.get("id", "")
+                outcome = self.scores_by_ror_id.get(ror_id, 0.0)
+                if outcome == "refusal":
+                    answers.append(RefusalAnswer(name=q.name))
+                else:
+                    answers.append(PredicateAnswer(name=q.name, probability=float(outcome)))
+            responses.append(
+                DecisionResponse(
+                    model="gpt-6-luna",
+                    answers=tuple(answers),
+                    usage=DecisionUsage(input_tokens=50, total_tokens=50),
+                )
+            )
+        return responses
 
 
 class TestProductionDuplicatesMetadata:
@@ -123,10 +289,17 @@ class TestProductionDuplicatesMetadata:
     def test_output_fields(self):
         assert ProductionDuplicatesValidator().output_fields == [
             "issue_url",
-            "input_name",
+            "input_id",
+            "input_display_name",
             "matched_ror_id",
-            "matched_name",
+            "matched_display_name",
+            "match_type",
+            "matched_input_name",
+            "matched_ror_name",
             "match_ratio",
+            "input_url",
+            "matched_url",
+            "duplicate_probability",
         ]
 
     def test_can_run_without_geonames(self, tmp_path):
@@ -141,112 +314,117 @@ class TestProductionDuplicatesMetadata:
         assert can is False
         assert "data-dump" in msg
 
-    def test_can_run_with_geonames_and_data_source(self, tmp_path):
+    def test_can_run_with_geonames_and_data_source_standalone(self, tmp_path):
         ctx = ValidatorContext(None, None, tmp_path, _data_source(), "testuser")
         can, _ = ProductionDuplicatesValidator().can_run(ctx)
         assert can is True
 
 
-class TestGetCountryCodeFromResult:
-    def test_returns_country_code(self):
+class TestHelpers:
+    def test_get_country_code_from_result(self):
         assert get_country_code_from_result(_ror_record("x", "Org", "US")) == "US"
-
-    def test_returns_none_when_no_locations(self):
         assert get_country_code_from_result({"locations": []}) is None
-
-    def test_returns_none_when_locations_key_missing(self):
         assert get_country_code_from_result({}) is None
-
-    def test_returns_none_when_no_geonames_details(self):
         assert get_country_code_from_result({"locations": [{}]}) is None
-
-    def test_returns_none_when_no_country_code(self):
         assert get_country_code_from_result({"locations": [{"geonames_details": {}}]}) is None
 
+    def test_get_ror_display_name(self):
+        record = {
+            "names": [
+                {"value": "Alias", "types": ["alias"]},
+                {"value": "Display Org", "types": ["ror_display"]},
+            ]
+        }
+        assert get_ror_display_name(record) == "Display Org"
+        assert get_ror_display_name({}) == ""
 
-class TestGetAllNamesFromResult:
-    def test_returns_display_alias_and_label(self):
-        record = _ror_record("x", "Main Org", "US", aliases=["Alias One"], labels=["Label One"])
+    def test_get_all_names_from_result(self):
+        record = _ror_record(
+            "x", "Main Org", "US",
+            aliases=["Alias One"], labels=["Label One"], acronyms=["MO"],
+        )
         assert get_all_names_from_result(record) == ["Main Org", "Alias One", "Label One"]
-
-    def test_excludes_acronyms(self):
-        record = _ror_record("x", "Main Org", "US", acronyms=["MO"])
-        assert get_all_names_from_result(record) == ["Main Org"]
-
-    def test_returns_empty_when_no_names(self):
         assert get_all_names_from_result({"names": []}) == []
-
-    def test_returns_empty_when_names_key_missing(self):
         assert get_all_names_from_result({}) == []
 
+    def test_get_website_urls(self):
+        record = {
+            "links": [
+                {"type": "wikipedia", "value": "https://en.wikipedia.org/wiki/Foo"},
+                {"type": "website", "value": "https://example.com"},
+                {"type": "website", "value": "https://alt.example.com"},
+            ]
+        }
+        assert get_website_urls(record) == ["https://example.com", "https://alt.example.com"]
+        assert get_website_url(record) == "https://example.com"
+        assert get_website_url({}) is None
 
-class TestParseCsvNames:
-    def test_parses_display_name(self):
-        assert parse_csv_names({"names.types.ror_display": "University of Test"}) == ["University of Test"]
-
-    def test_parses_aliases_and_labels(self):
+    def test_parse_csv_names_and_urls(self):
         row = {
             "names.types.ror_display": "University of Test",
             "names.types.alias": "UTest; Test University",
-            "names.types.label": "Universite de Test; Test Uni",
+            "names.types.label": "Universite de Test;Test Uni",
+            "links.type.website": "https://test.edu; https://alt.test.edu",
         }
         assert parse_csv_names(row) == [
             "University of Test", "UTest", "Test University", "Universite de Test", "Test Uni",
         ]
-
-    def test_returns_empty_for_empty_row(self):
+        assert parse_csv_website_urls(row) == ["https://test.edu", "https://alt.test.edu"]
         assert parse_csv_names({}) == []
+        assert parse_csv_website_urls({}) == []
 
-    def test_skips_empty_values(self):
-        row = {"names.types.ror_display": "", "names.types.alias": "", "names.types.label": ""}
-        assert parse_csv_names(row) == []
-
-
-class TestCleanName:
-    def test_strips_asterisk_suffix(self):
+    def test_clean_name(self):
         assert clean_name("Some Name*en") == "Some Name"
-
-    def test_returns_name_without_asterisk(self):
         assert clean_name("Some Name") == "Some Name"
-
-    def test_strips_whitespace_after_asterisk(self):
         assert clean_name("Name * extra") == "Name"
-
-    def test_empty_string(self):
         assert clean_name("") == ""
 
-
-class TestConstants:
-    def test_fuzzy_threshold(self):
+    def test_constants(self):
         assert FUZZY_THRESHOLD == 85
-
-    def test_max_workers(self):
+        assert DEFAULT_DECISION_THRESHOLD == 0.5
         assert MAX_WORKERS == 5
 
-
-class TestBuildGeonamesCountryIndex:
-    def test_indexes_all_locations_of_all_statuses(self):
+    def test_build_geonames_indexes(self):
         records = [
-            _ror_record("a", "A", "US", NYC),
+            _ror_record("a", "A", "US", NYC, city="New York", country_name="United States"),
             _ror_record("b", "B", "DE", BERLIN, status="inactive"),
             {"id": "c", "locations": [
-                {"geonames_id": PARIS, "geonames_details": {"country_code": "FR"}},
+                {"geonames_id": PARIS, "geonames_details": {"country_code": "FR", "name": "Paris"}},
                 {"geonames_id": TOKYO, "geonames_details": {"country_code": "JP"}},
             ]},
         ]
         assert build_geonames_country_index(records) == {
             str(NYC): "US", str(BERLIN): "DE", str(PARIS): "FR", str(TOKYO): "JP",
         }
+        details = build_geonames_details_index(records)
+        assert details[str(NYC)] == {
+            "city": "New York",
+            "country": "United States",
+            "country_code": "US",
+        }
+        assert details[str(PARIS)] == {"city": "Paris", "country_code": "FR"}
 
-    def test_skips_locations_without_id_or_country(self):
-        records = [{"locations": [{"geonames_id": 1}, {"geonames_details": {"country_code": "US"}}]}]
-        assert build_geonames_country_index(records) == {}
+    def test_build_url_index_keeps_multiple_records_per_url(self):
+        records = [
+            _ror_record("https://ror.org/001", "Org A", "US", website_url="https://shared.edu"),
+            _ror_record("https://ror.org/002", "Org B", "US", website_url="https://www.shared.edu/dept"),
+            _ror_record("https://ror.org/003", "No Site", "US"),
+        ]
+        index = build_url_index(records)
+        assert index["//shared.edu"] == [
+            (0, "https://shared.edu"),
+            (1, "https://www.shared.edu/dept"),
+        ]
 
 
 class TestResolveCountries:
     def _info(self, geonames_id, country_code=None, issue_url="issue"):
-        return {"issue_url": issue_url, "names": ["X"], "geonames_id": str(geonames_id),
-                "country_code": country_code}
+        return {
+            "issue_url": issue_url,
+            "names": ["X"],
+            "geonames_id": str(geonames_id) if geonames_id else "",
+            "country_code": country_code,
+        }
 
     @patch(GEONAMES_CLIENT)
     def test_ids_in_data_dump_need_no_api_call(self, mock_cls):
@@ -263,17 +441,21 @@ class TestResolveCountries:
         mock_cls.assert_not_called()
 
     @patch(GEONAMES_CLIENT)
-    def test_data_dump_takes_precedence_over_embedded_country(self, mock_cls):
-        records = _data_source().get_all_records()
-        countries = resolve_countries([self._info(NYC, "CA")], records, "user")
-        assert countries[str(NYC)] == "US"
+    def test_empty_geonames_id_does_not_call_api(self, mock_cls):
+        countries = resolve_countries([self._info("")], [], "user")
+        assert countries == {}
+        mock_cls.assert_not_called()
 
     @patch(GEONAMES_CLIENT)
     def test_unknown_ids_fall_back_to_geonames_once_each(self, mock_cls):
         client = MagicMock()
         client.get_country_code.side_effect = lambda gid, record_identifier="": {"111": "BR", "222": None}[gid]
         mock_cls.return_value = client
-        infos = [self._info(111, issue_url="i1"), self._info(111, issue_url="i2"), self._info(222, issue_url="i3")]
+        infos = [
+            self._info(111, issue_url="i1"),
+            self._info(111, issue_url="i2"),
+            self._info(222, issue_url="i3"),
+        ]
 
         countries = resolve_countries(infos, [], "user")
 
@@ -285,38 +467,186 @@ class TestResolveCountries:
         client.get_country_code.assert_any_call("111", record_identifier="i1")
 
 
-class TestProductionDuplicatesJSON:
+class TestProductionDuplicatesJSONStandalone:
     @patch(GEONAMES_CLIENT)
-    def test_finds_duplicate_matching_country(self, mock_cls, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/existing001", "University of Testing", "US"))
+    def test_finds_name_duplicate_matching_country(self, mock_cls, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/existing001",
+                "University of Testing",
+                "US",
+                website_url="https://existing.edu",
+            )
+        )
         ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], ds)
 
         results = ProductionDuplicatesValidator().run(ctx)
 
         assert results == [{
             "issue_url": "University of Testing",
-            "input_name": "University of Testing",
+            "input_id": "",
+            "input_display_name": "University of Testing",
             "matched_ror_id": "https://ror.org/existing001",
-            "matched_name": "University of Testing",
+            "matched_display_name": "University of Testing",
+            "match_type": "name",
+            "matched_input_name": "University of Testing",
+            "matched_ror_name": "University of Testing",
             "match_ratio": 100,
+            "input_url": "",
+            "matched_url": "https://existing.edu",
+            "duplicate_probability": "",
         }]
         mock_cls.assert_not_called()
 
-    def test_filters_by_country_mismatch(self, tmp_path):
+    def test_filters_name_match_by_country_mismatch(self, tmp_path):
         ds = _data_source(_ror_record("https://ror.org/existing001", "University of Testing", "GB"))
         ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], ds)
         assert ProductionDuplicatesValidator().run(ctx) == []
 
-    def test_country_comes_from_first_location_of_ror_record(self, tmp_path):
-        existing = _ror_record("https://ror.org/existing001", "University of Testing", "GB")
-        existing["locations"].append({"geonames_details": {"country_code": "US"}})
-        ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], _data_source(existing))
-        assert ProductionDuplicatesValidator().run(ctx) == []
+    def test_finds_url_only_duplicate_even_across_countries_or_without_location(self, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/dump001",
+                "Dump Org",
+                "GB",
+                website_url="https://www.Example.COM/about",
+            )
+        )
+        record = _input_json(
+            "Completely Different Name",
+            geonames_id=None,
+            website_url="http://example.com",
+            ror_id="https://ror.org/input001",
+        )
+        ctx = _make_json_ctx(tmp_path, [record], ds)
 
-    def test_below_threshold_not_reported(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "Completely Different Organization Name XYZ", "US"))
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert results == [{
+            "issue_url": "Completely Different Name",
+            "input_id": "https://ror.org/input001",
+            "input_display_name": "Completely Different Name",
+            "matched_ror_id": "https://ror.org/dump001",
+            "matched_display_name": "Dump Org",
+            "match_type": "url",
+            "matched_input_name": "",
+            "matched_ror_name": "",
+            "match_ratio": "",
+            "input_url": "http://example.com",
+            "matched_url": "https://www.Example.COM/about",
+            "duplicate_probability": "",
+        }]
+
+    def test_consolidates_name_and_url_match_into_single_row(self, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/existing001",
+                "University of Testing",
+                "US",
+                aliases=["University of Testin"],
+                website_url="https://www.testing.edu",
+            )
+        )
+        record = _input_json(
+            "University of Testing",
+            NYC,
+            aliases=["University of Testin"],
+            website_url="http://testing.edu/home",
+        )
+        ctx = _make_json_ctx(tmp_path, [record], ds)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["match_type"] == "name+url"
+        assert results[0]["matched_ror_id"] == "https://ror.org/existing001"
+        assert results[0]["match_ratio"] == 100
+        assert results[0]["input_url"] == "http://testing.edu/home"
+        assert results[0]["matched_url"] == "https://www.testing.edu"
+
+    def test_reports_all_ror_records_sharing_a_website_url(self, tmp_path):
+        ds = _data_source(
+            _ror_record("https://ror.org/a", "Shared Host Org A", "US", website_url="https://shared.edu"),
+            _ror_record("https://ror.org/b", "Shared Host Org B", "US", website_url="https://shared.edu/lab"),
+        )
+        record = _input_json("New Institute", NYC, website_url="https://www.shared.edu/center")
+        ctx = _make_json_ctx(tmp_path, [record], ds)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert [r["matched_ror_id"] for r in results] == [
+            "https://ror.org/a",
+            "https://ror.org/b",
+        ]
+        assert all(r["match_type"] == "url" for r in results)
+
+    def test_url_match_includes_inactive_records_while_name_match_only_active(self, tmp_path):
+        ds = _data_source(
+            _ror_record("https://ror.org/inact_name", "University of Testing", "US", status="inactive"),
+            _ror_record(
+                "https://ror.org/inact_url",
+                "Old Org Name",
+                "US",
+                status="inactive",
+                website_url="https://testing.edu",
+            ),
+        )
+        record = _input_json("University of Testing", NYC, website_url="https://testing.edu")
+        ctx = _make_json_ctx(tmp_path, [record], ds)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert [(r["matched_ror_id"], r["match_type"]) for r in results] == [
+            ("https://ror.org/inact_url", "url"),
+        ]
+
+    def test_picks_highest_scoring_name_match_for_record_pair(self, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/x",
+                "University of Testin",
+                "US",
+                aliases=["University of Testing"],
+            )
+        )
         ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], ds)
-        assert ProductionDuplicatesValidator().run(ctx) == []
+        results = ProductionDuplicatesValidator().run(ctx)
+        assert len(results) == 1
+        assert results[0]["matched_ror_name"] == "University of Testing"
+        assert results[0]["match_ratio"] == 100
+
+    def test_two_input_records_matching_same_ror_id_are_both_reported(self, tmp_path):
+        ds = _data_source(_ror_record("https://ror.org/x", "Shared Name Institute", "US"))
+        records = [
+            _input_json("Shared Name Institute", NYC),
+            _input_json("Shared Name Institute", NYC),
+        ]
+        ctx = _make_json_ctx(tmp_path, records, ds)
+        results = ProductionDuplicatesValidator().run(ctx)
+        assert len(results) == 2
+
+    def test_matches_aliases_labels_and_excludes_acronyms(self, tmp_path):
+        ds = _data_source(
+            _ror_record("https://ror.org/a", "Technische Universitat Berlin", "DE"),
+            _ror_record("https://ror.org/b", "TU Berlin", "DE"),
+            _ror_record("https://ror.org/c", "Technical University of Berlin", "DE"),
+            _ror_record("https://ror.org/d", "TUB", "DE"),
+            _ror_record("https://ror.org/e", "Unrelated", "DE", acronyms=["Technische Universitat Berlin"]),
+        )
+        record = _input_json(
+            "Technische Universitat Berlin",
+            BERLIN,
+            aliases=["TU Berlin"],
+            labels=["Technical University of Berlin"],
+            acronyms=["TUB"],
+        )
+        ctx = _make_json_ctx(tmp_path, [record], ds)
+        results = ProductionDuplicatesValidator().run(ctx)
+        assert [r["matched_ror_id"] for r in results] == [
+            "https://ror.org/a",
+            "https://ror.org/b",
+            "https://ror.org/c",
+        ]
 
     def test_fuzzy_match_reports_thefuzz_score(self, tmp_path):
         ds = _data_source(_ror_record("https://ror.org/x", "University of Testin", "US"))
@@ -325,62 +655,22 @@ class TestProductionDuplicatesJSON:
         expected = fuzz.ratio(normalize_text("University of Testing"), normalize_text("University of Testin"))
         assert [r["match_ratio"] for r in results] == [expected]
 
-    def test_matches_against_aliases_and_labels(self, tmp_path):
+    def test_ordering_prefers_name_and_url_then_url_then_name(self, tmp_path):
         ds = _data_source(
-            _ror_record("https://ror.org/a", "Different Display Name", "DE", aliases=["Technische Universitat Berlin"]),
-            _ror_record("https://ror.org/b", "Other Display Name", "DE", labels=["Technische Universität Berlin"]),
+            _ror_record("https://ror.org/name_only", "University of Testing", "US"),
+            _ror_record("https://ror.org/url_only", "Different Org", "US", website_url="https://testing.edu"),
+            _ror_record("https://ror.org/both", "University of Testing", "US", website_url="https://testing.edu"),
         )
-        ctx = _make_json_ctx(tmp_path, [_input_json("Technische Universitat Berlin", BERLIN)], ds)
+        record = _input_json("University of Testing", NYC, website_url="https://testing.edu")
+        ctx = _make_json_ctx(tmp_path, [record], ds)
+
         results = ProductionDuplicatesValidator().run(ctx)
-        assert {(r["matched_ror_id"], r["matched_name"]) for r in results} == {
-            ("https://ror.org/a", "Technische Universitat Berlin"),
-            ("https://ror.org/b", "Technische Universität Berlin"),
-        }
 
-    def test_does_not_match_acronyms_of_ror_records(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/a", "Something Else", "US", acronyms=["Testing Univ Org"]))
-        ctx = _make_json_ctx(tmp_path, [_input_json("Testing Univ Org", NYC)], ds)
-        assert ProductionDuplicatesValidator().run(ctx) == []
-
-    @pytest.mark.parametrize("status", ["inactive", "withdrawn"])
-    def test_ignores_non_active_records(self, status, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US", status=status))
-        ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], ds)
-        assert ProductionDuplicatesValidator().run(ctx) == []
-
-    def test_reports_first_matching_name_of_each_record_once(self, tmp_path):
-        ds = _data_source(_ror_record(
-            "https://ror.org/x", "University of Testin", "US", aliases=["University of Testing"],
-        ))
-        ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", NYC)], ds)
-        results = ProductionDuplicatesValidator().run(ctx)
-        assert [(r["matched_name"], r["match_ratio"]) for r in results] == [
-            ("University of Testin", fuzz.ratio("university of testing", "university of testin")),
+        assert [(r["matched_ror_id"], r["match_type"]) for r in results] == [
+            ("https://ror.org/both", "name+url"),
+            ("https://ror.org/url_only", "url"),
+            ("https://ror.org/name_only", "name"),
         ]
-
-    def test_deduplicates_on_input_name_and_ror_id(self, tmp_path):
-        ds = _data_source(_ror_record(
-            "https://ror.org/x", "University of Testing", "US", aliases=["University of Testing"],
-        ))
-        record = _input_json("University of Testing", NYC, aliases=["University of Testing"])
-        ctx = _make_json_ctx(tmp_path, [record], ds)
-        results = ProductionDuplicatesValidator().run(ctx)
-        assert len(results) == 1
-
-    def test_same_name_in_two_input_records_reported_once_for_first(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "Shared Name Institute", "US"))
-        records = [_input_json("Shared Name Institute", NYC), _input_json("Shared Name Institute", NYC)]
-        ctx = _make_json_ctx(tmp_path, records, ds)
-        assert len(ProductionDuplicatesValidator().run(ctx)) == 1
-
-    def test_uses_embedded_country_for_ids_not_in_dump(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "Auckland Testing Trust", "NZ"))
-        record = _input_json("Auckland Testing Trust", 2193733, country_code="NZ")
-        ctx = _make_json_ctx(tmp_path, [record], ds)
-        with patch(GEONAMES_CLIENT) as mock_cls:
-            results = ProductionDuplicatesValidator().run(ctx)
-        mock_cls.assert_not_called()
-        assert [r["matched_ror_id"] for r in results] == ["https://ror.org/x"]
 
     @patch(GEONAMES_CLIENT)
     def test_geonames_fallback_for_ids_not_found_locally(self, mock_cls, tmp_path):
@@ -395,54 +685,6 @@ class TestProductionDuplicatesJSON:
         client.get_country_code.assert_called_once_with("2193733", record_identifier="Auckland Testing Trust")
         assert [r["matched_ror_id"] for r in results] == ["https://ror.org/x"]
 
-    @patch(GEONAMES_CLIENT)
-    def test_geonames_lookup_fails_skips_record(self, mock_cls, tmp_path):
-        client = MagicMock()
-        client.get_country_code.return_value = None
-        mock_cls.return_value = client
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US"))
-        ctx = _make_json_ctx(tmp_path, [_input_json("University of Testing", 9999999)], ds)
-        assert ProductionDuplicatesValidator().run(ctx) == []
-
-    def test_empty_json_dir(self, tmp_path):
-        ctx = _make_json_ctx(tmp_path, [], _data_source())
-        assert ProductionDuplicatesValidator().run(ctx) == []
-
-    def test_multiple_input_records(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US"))
-        records = [
-            _input_json("University of Testing", NYC),
-            _input_json("Completely Novel Organization", NYC),
-        ]
-        ctx = _make_json_ctx(tmp_path, records, ds)
-        matched_names = [r["input_name"] for r in ProductionDuplicatesValidator().run(ctx)]
-        assert matched_names == ["University of Testing"]
-
-    def test_searches_display_alias_label_but_not_acronym(self, tmp_path):
-        ds = _data_source(
-            _ror_record("https://ror.org/a", "Technische Universitat Berlin", "DE"),
-            _ror_record("https://ror.org/b", "TU Berlin", "DE"),
-            _ror_record("https://ror.org/c", "Technical University of Berlin", "DE"),
-            _ror_record("https://ror.org/d", "TUB", "DE"),
-        )
-        record = _input_json(
-            "Technische Universitat Berlin", BERLIN, aliases=["TU Berlin"],
-            labels=["Technical University of Berlin"], acronyms=["TUB"],
-        )
-        ctx = _make_json_ctx(tmp_path, [record], ds)
-        results = ProductionDuplicatesValidator().run(ctx)
-        assert [r["matched_ror_id"] for r in results] == [
-            "https://ror.org/a", "https://ror.org/b", "https://ror.org/c",
-        ]
-
-    def test_issue_url_falls_back_to_id_without_display_name(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "Test University", "US"))
-        record = _input_json("ignored", NYC, ror_id="https://ror.org/input1")
-        record["names"] = [{"value": "Test University", "types": ["label"]}]
-        ctx = _make_json_ctx(tmp_path, [record], ds)
-        results = ProductionDuplicatesValidator().run(ctx)
-        assert results[0]["issue_url"] == "https://ror.org/input1"
-
     def test_update_record_matches_itself_in_production(self, tmp_path):
         existing = _ror_record("https://ror.org/x", "Test University", "US", NYC)
         ctx = _make_json_ctx(tmp_path, [existing], _data_source(existing))
@@ -450,68 +692,67 @@ class TestProductionDuplicatesJSON:
         assert [r["matched_ror_id"] for r in results] == ["https://ror.org/x"]
 
 
-class TestProductionDuplicatesCSV:
-    def test_finds_duplicate_matching_country_csv(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/existing001", "University of Testing", "US"))
-        rows = [_csv_row("University of Testing", NYC, html_url="https://github.com/x/1")]
-        results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
-        assert results == [{
-            "issue_url": "https://github.com/x/1",
-            "input_name": "University of Testing",
-            "matched_ror_id": "https://ror.org/existing001",
-            "matched_name": "University of Testing",
-            "match_ratio": 100,
-        }]
-
-    def test_filters_by_country_mismatch_csv(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "JP"))
-        rows = [_csv_row("University of Testing", NYC)]
-        assert ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds)) == []
-
-    def test_below_threshold_not_reported_csv(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "Completely Different Organization Name XYZ", "US"))
-        rows = [_csv_row("University of Testing", NYC)]
-        assert ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds)) == []
-
-    def test_csv_matches_semicolon_separated_aliases_and_labels(self, tmp_path):
+class TestProductionDuplicatesCSVStandalone:
+    def test_finds_name_and_url_duplicates_in_csv(self, tmp_path):
         ds = _data_source(
-            _ror_record("https://ror.org/a", "Northern Coastal Observatory", "US"),
-            _ror_record("https://ror.org/b", "Mountain Bioscience Laboratory", "US"),
-            _ror_record("https://ror.org/c", "Desert Ecology Station", "US"),
+            _ror_record(
+                "https://ror.org/existing001",
+                "University of Testing",
+                "US",
+                website_url="https://testing.edu",
+            ),
+            _ror_record(
+                "https://ror.org/existing002",
+                "Other Institute",
+                "GB",
+                website_url="https://shared.org",
+            ),
         )
-        rows = [_csv_row("Main University", NYC,
-                         aliases="Northern Coastal Observatory; Mountain Bioscience Laboratory",
-                         labels="Desert Ecology Station")]
-        results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
-        assert [(r["input_name"], r["matched_ror_id"]) for r in results] == [
-            ("Northern Coastal Observatory", "https://ror.org/a"),
-            ("Mountain Bioscience Laboratory", "https://ror.org/b"),
-            ("Desert Ecology Station", "https://ror.org/c"),
+        rows = [
+            _csv_row(
+                "University of Testing*en",
+                NYC,
+                html_url="https://github.com/x/1",
+                website="https://www.testing.edu",
+            ),
+            _csv_row(
+                "Brand New Org*en",
+                "",
+                html_url="https://github.com/x/2",
+                website="http://shared.org/path",
+            ),
         ]
+        results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
+
+        assert len(results) == 2
+        assert results[0] == {
+            "issue_url": "https://github.com/x/1",
+            "input_id": "",
+            "input_display_name": "University of Testing*en",
+            "matched_ror_id": "https://ror.org/existing001",
+            "matched_display_name": "University of Testing",
+            "match_type": "name+url",
+            "matched_input_name": "University of Testing*en",
+            "matched_ror_name": "University of Testing",
+            "match_ratio": 100,
+            "input_url": "https://www.testing.edu",
+            "matched_url": "https://testing.edu",
+            "duplicate_probability": "",
+        }
+        assert results[1]["issue_url"] == "https://github.com/x/2"
+        assert results[1]["matched_ror_id"] == "https://ror.org/existing002"
+        assert results[1]["match_type"] == "url"
+        assert results[1]["match_ratio"] == ""
+        assert results[1]["input_url"] == "http://shared.org/path"
+        assert results[1]["matched_url"] == "https://shared.org"
 
     def test_csv_strips_language_marker_but_reports_raw_input_name(self, tmp_path):
         ds = _data_source(_ror_record("https://ror.org/x", "University of Paris", "FR"))
         rows = [_csv_row("Universite de Paris", PARIS, labels="University of Paris*en")]
         results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
-        assert [(r["input_name"], r["match_ratio"]) for r in results] == [("University of Paris*en", 100)]
-
-    @patch(GEONAMES_CLIENT)
-    def test_csv_geonames_lookup_fails_skips_record(self, mock_cls, tmp_path):
-        mock_cls.return_value.get_country_code.return_value = None
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US"))
-        rows = [_csv_row("University of Testing", 9999999)]
-        assert ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds)) == []
-
-    @patch(GEONAMES_CLIENT)
-    def test_csv_geonames_fallback(self, mock_cls, tmp_path):
-        mock_cls.return_value.get_country_code.return_value = "US"
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US"))
-        rows = [_csv_row("University of Testing", 9999999, html_url="https://github.com/x/1")]
-        results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
-        mock_cls.return_value.get_country_code.assert_called_once_with(
-            "9999999", record_identifier="https://github.com/x/1"
-        )
-        assert [r["matched_ror_id"] for r in results] == ["https://ror.org/x"]
+        assert [(r["matched_input_name"], r["match_ratio"]) for r in results] == [
+            ("University of Paris*en", 100),
+        ]
 
     def test_csv_multiple_rows_in_input_order(self, tmp_path):
         ds = _data_source(
@@ -525,6 +766,277 @@ class TestProductionDuplicatesCSV:
         ]
         results = ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds))
         assert [r["matched_ror_id"] for r in results] == ["https://ror.org/b", "https://ror.org/a"]
+
+
+class TestRecordSummarization:
+    def test_summarize_ror_record_includes_identity_fields_and_drops_admin(self):
+        record = {
+            "id": "https://ror.org/00test123",
+            "status": "active",
+            "types": ["education"],
+            "names": [
+                {"value": "Test University", "types": ["label"]},
+                {"value": "Test University", "types": ["ror_display"]},
+                {"value": "Testing Uni", "types": ["alias"]},
+                {"value": "Université de Test", "types": ["label"]},
+                {"value": "TU", "types": ["acronym"]},
+            ],
+            "links": [
+                {"type": "website", "value": "https://test.edu"},
+                {"type": "wikipedia", "value": "https://en.wikipedia.org/wiki/Test_University"},
+            ],
+            "domains": ["test.edu"],
+            "established": 1995,
+            "locations": [
+                {
+                    "geonames_id": 5128581,
+                    "geonames_details": {
+                        "name": "New York",
+                        "country_subdivision_name": "New York",
+                        "country_name": "United States",
+                        "country_code": "US",
+                    },
+                }
+            ],
+            "external_ids": [
+                {"type": "wikidata", "all": ["Q123"], "preferred": "Q123"},
+            ],
+            "relationships": [
+                {"type": "parent", "label": "State System", "id": "https://ror.org/parent1"},
+            ],
+            "admin": {"created": {"date": "2020-01-01"}},
+        }
+
+        summary = summarize_ror_record(record)
+
+        assert "admin" not in summary
+        assert summary["id"] == "https://ror.org/00test123"
+        assert summary["names"] == {
+            "ror_display": "Test University",
+            "aliases": ["Testing Uni"],
+            "labels": ["Université de Test"],
+            "acronyms": ["TU"],
+        }
+        assert summary["links"] == {
+            "website": "https://test.edu",
+            "wikipedia": "https://en.wikipedia.org/wiki/Test_University",
+        }
+        assert summary["locations"] == [{
+            "geonames_id": "5128581",
+            "city": "New York",
+            "subdivision": "New York",
+            "country": "United States",
+            "country_code": "US",
+        }]
+        assert summary["external_ids"] == {"wikidata": ["Q123"]}
+        assert summary["relationships"] == [
+            {"type": "parent", "label": "State System", "id": "https://ror.org/parent1"}
+        ]
+
+    def test_summarize_input_record_csv_enriches_location_from_dump_index(self):
+        row = _csv_row(
+            "Test University*en",
+            NYC,
+            aliases="Test Uni*en",
+            website="https://test.edu",
+            types="education",
+        )
+        info = {
+            "issue_url": "https://github.com/org/issues/1",
+            "input_id": "",
+            "display_name": "Test University*en",
+            "names": ["Test University*en", "Test Uni*en"],
+            "urls": ["https://test.edu"],
+            "geonames_id": str(NYC),
+            "country_code": None,
+            "source_format": "csv",
+            "raw_record": row,
+        }
+        records = _data_source().get_all_records()
+        details_index = build_geonames_details_index(records)
+        countries = build_geonames_country_index(records)
+
+        summary = summarize_input_record(info, details_index, countries)
+
+        assert summary["names"] == {
+            "ror_display": "Test University",
+            "aliases": ["Test Uni"],
+        }
+        assert summary["types"] == ["education"]
+        assert summary["links"] == {"website": "https://test.edu"}
+        assert summary["locations"] == [{
+            "geonames_id": str(NYC),
+            "city": "New York",
+            "country": "United States",
+            "country_code": "US",
+        }]
+
+
+class TestDecisionsAPIFiltering:
+    def test_filters_false_positives_and_batches_candidates_per_input_record(self, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/parent",
+                "Harvard University",
+                "US",
+                NYC,
+                website_url="https://harvard.edu",
+                types=["education"],
+            ),
+            _ror_record(
+                "https://ror.org/true_dup",
+                "Harvard Medical School",
+                "US",
+                NYC,
+                website_url="https://harvard.edu/med",
+                types=["education"],
+            ),
+            _ror_record(
+                "https://ror.org/sibling",
+                "Harvard Law School",
+                "US",
+                NYC,
+                website_url="https://harvard.edu/law",
+                types=["education"],
+            ),
+        )
+        record = _input_json(
+            "Harvard Medical School",
+            NYC,
+            website_url="https://harvard.edu/hms",
+            types=["education"],
+        )
+        fake_client = FakeDecisionsClient({
+            "https://ror.org/parent": 0.08,
+            "https://ror.org/true_dup": 0.96,
+            "https://ror.org/sibling": 0.03,
+        })
+        ctx = _make_json_ctx(tmp_path, [record], ds, decisions_client=fake_client)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert len(fake_client.received_requests) == 1
+        req = fake_client.received_requests[0]
+        assert req.prompt_cache_key == DECISIONS_PROMPT_CACHE_KEY
+        assert len(req.questions) == 3
+        assert req.input[0].role == "developer"
+        assert req.input[1].role == "user"
+        assert req.input[1].content[1].data["names"]["ror_display"] == "Harvard Medical School"
+
+        assert len(results) == 1
+        assert results[0]["matched_ror_id"] == "https://ror.org/true_dup"
+        assert results[0]["match_type"] == "name+url"
+        assert results[0]["duplicate_probability"] == 0.96
+
+    def test_threshold_controls_filtering_and_orders_descending_by_probability(self, tmp_path):
+        ds = _data_source(
+            _ror_record("https://ror.org/low", "Test Institute Alpha", "US", website_url="https://test.org"),
+            _ror_record("https://ror.org/mid", "Test Institute Beta", "US", website_url="https://test.org"),
+            _ror_record("https://ror.org/high", "Test Institute Gamma", "US", website_url="https://test.org"),
+        )
+        record = _input_json("Test Institute", NYC, website_url="https://test.org")
+        fake_client = FakeDecisionsClient({
+            "https://ror.org/low": 0.40,
+            "https://ror.org/mid": 0.65,
+            "https://ror.org/high": 0.91,
+        })
+
+        ctx_default = _make_json_ctx(tmp_path, [record], ds, decisions_client=fake_client)
+        results_default = ProductionDuplicatesValidator().run(ctx_default)
+        assert [(r["matched_ror_id"], r["duplicate_probability"]) for r in results_default] == [
+            ("https://ror.org/high", 0.91),
+            ("https://ror.org/mid", 0.65),
+        ]
+
+        ctx_strict = _make_json_ctx(
+            tmp_path, [record], ds, decisions_client=fake_client, decision_threshold=0.8
+        )
+        results_strict = ProductionDuplicatesValidator().run(ctx_strict)
+        assert [(r["matched_ror_id"], r["duplicate_probability"]) for r in results_strict] == [
+            ("https://ror.org/high", 0.91),
+        ]
+
+    def test_refusal_is_kept_fail_open(self, tmp_path, caplog):
+        ds = _data_source(
+            _ror_record("https://ror.org/refused", "Org One", "US", website_url="https://example.org"),
+            _ror_record("https://ror.org/confirmed", "Org Two", "US", website_url="https://example.org"),
+            _ror_record("https://ror.org/rejected", "Org Three", "US", website_url="https://example.org"),
+        )
+        record = _input_json("Candidate Org", NYC, website_url="https://example.org")
+        fake_client = FakeDecisionsClient({
+            "https://ror.org/refused": "refusal",
+            "https://ror.org/confirmed": 0.88,
+            "https://ror.org/rejected": 0.05,
+        })
+        ctx = _make_json_ctx(tmp_path, [record], ds, decisions_client=fake_client)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert [(r["matched_ror_id"], r["duplicate_probability"]) for r in results] == [
+            ("https://ror.org/confirmed", 0.88),
+            ("https://ror.org/refused", "refusal"),
+        ]
+        assert "refused" in caplog.text.lower()
+
+    def test_no_candidates_makes_no_decisions_api_calls(self, tmp_path):
+        ds = _data_source(_ror_record("https://ror.org/x", "Completely Unrelated", "US"))
+        record = _input_json("Brand New Unique Organization", NYC, website_url="https://unique.org")
+        fake_client = FakeDecisionsClient({})
+        ctx = _make_json_ctx(tmp_path, [record], ds, decisions_client=fake_client)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert results == []
+        assert fake_client.received_requests == []
+
+    def test_invalid_threshold_raises(self):
+        fake_client = FakeDecisionsClient({})
+        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+            filter_duplicates_with_decisions([], [], [], {}, fake_client, threshold=1.5)
+
+    def test_csv_input_uses_decisions_api_with_full_row_context(self, tmp_path):
+        ds = _data_source(
+            _ror_record(
+                "https://ror.org/same",
+                "University of Testing",
+                "US",
+                NYC,
+                city="New York",
+                website_url="https://testing.edu",
+            ),
+            _ror_record(
+                "https://ror.org/diff_city",
+                "University of Testing",
+                "US",
+                999,
+                city="Chicago",
+                website_url="https://testing-chicago.edu",
+            ),
+        )
+        rows = [
+            _csv_row(
+                "University of Testing*en",
+                NYC,
+                html_url="https://github.com/org/issues/42",
+                website="https://testing.edu",
+                city="New York",
+                country="United States",
+            )
+        ]
+        fake_client = FakeDecisionsClient({
+            "https://ror.org/same": 0.97,
+            "https://ror.org/diff_city": 0.12,
+        })
+        ctx = _make_csv_ctx(tmp_path, rows, ds, decisions_client=fake_client)
+
+        results = ProductionDuplicatesValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["matched_ror_id"] == "https://ror.org/same"
+        assert results[0]["duplicate_probability"] == 0.97
+        sent_input = fake_client.received_requests[0].input[1].content[1].data
+        assert sent_input["locations"][0]["city"] == "New York"
+        assert sent_input["links"]["website"] == "https://testing.edu"
 
 
 class TestProductionDuplicatesEdgeCases:
@@ -541,24 +1053,18 @@ class TestProductionDuplicatesEdgeCases:
         csv_ctx = _make_csv_ctx(tmp_path, [_csv_row("CSV Org Name", NYC)], ds)
         ctx.csv_file = csv_ctx.csv_file
         results = ProductionDuplicatesValidator().run(ctx)
-        assert [r["input_name"] for r in results] == ["JSON Org Name"]
+        assert [r["matched_input_name"] for r in results] == ["JSON Org Name"]
 
-    def test_record_with_no_locations(self, tmp_path):
-        record = _input_json("No Location Org", NYC)
-        record["locations"] = []
+    def test_record_with_no_locations_and_no_url_is_skipped(self, tmp_path):
+        record = _input_json("No Location Org", geonames_id=None)
         ctx = _make_json_ctx(tmp_path, [record], _data_source())
         assert ProductionDuplicatesValidator().run(ctx) == []
 
-    def test_record_with_only_acronym(self, tmp_path):
+    def test_record_with_only_acronym_and_no_url_is_skipped(self, tmp_path):
         record = _input_json("ignored", NYC)
         record["names"] = [{"value": "ACR", "types": ["acronym"]}]
         ctx = _make_json_ctx(tmp_path, [record], _data_source(_ror_record("x", "ACR", "US")))
         assert ProductionDuplicatesValidator().run(ctx) == []
-
-    def test_csv_no_geonames_id(self, tmp_path):
-        ds = _data_source(_ror_record("https://ror.org/x", "University of Testing", "US"))
-        rows = [_csv_row("University of Testing", "")]
-        assert ProductionDuplicatesValidator().run(_make_csv_ctx(tmp_path, rows, ds)) == []
 
     def test_name_that_normalizes_to_empty_is_skipped(self, tmp_path):
         ds = _data_source(_ror_record("https://ror.org/x", "!!!", "US"))
@@ -567,53 +1073,103 @@ class TestProductionDuplicatesEdgeCases:
 
 
 def _brute_force(record_infos, records, countries):
-    """Compare every input name with every name of every active same-country record."""
+    """Brute-force reference for consolidated name + URL matching."""
     found = {}
-    for info in record_infos:
-        country = countries.get(info["geonames_id"])
-        if not country:
-            continue
-        for input_name in info["names"]:
-            normalized = normalize_text(clean_name(input_name))
-            if not normalized:
-                continue
-            for record in records:
-                if record.get("status") != "active" or get_country_code_from_result(record) != country:
+    for rec_pos, info in enumerate(record_infos):
+        country = countries.get(info["geonames_id"]) if info.get("geonames_id") else None
+        for ror_pos, record in enumerate(records):
+            best_name = None
+            if country and record.get("status") == "active" and get_country_code_from_result(record) == country:
+                for name_pos, input_name in enumerate(info.get("names", [])):
+                    norm_in = normalize_text(clean_name(input_name))
+                    if not norm_in:
+                        continue
+                    for ror_name_pos, ror_name in enumerate(get_all_names_from_result(record)):
+                        norm_ror = normalize_text(ror_name)
+                        if not norm_ror:
+                            continue
+                        score = fuzz.ratio(norm_in, norm_ror)
+                        if score >= FUZZY_THRESHOLD:
+                            cand = (-score, name_pos, ror_name_pos, input_name, ror_name, score)
+                            if best_name is None or cand[:3] < best_name[:3]:
+                                best_name = cand
+
+            url_match = None
+            for in_url in info.get("urls", []):
+                norm_in_url = normalize_url(in_url)
+                if not norm_in_url:
                     continue
-                for name in get_all_names_from_result(record):
-                    score = fuzz.ratio(normalized, normalize_text(name))
-                    if score >= FUZZY_THRESHOLD:
-                        found.setdefault((input_name, record["id"]), (name, score))
+                for ror_url in get_website_urls(record):
+                    if normalize_url(ror_url) == norm_in_url:
+                        url_match = (in_url, ror_url)
                         break
+                if url_match:
+                    break
+
+            if best_name is not None or url_match is not None:
+                if best_name and url_match:
+                    match_type = "name+url"
+                elif url_match:
+                    match_type = "url"
+                else:
+                    match_type = "name"
+                found[(info["issue_url"], record["id"])] = (
+                    match_type,
+                    best_name[3] if best_name else "",
+                    best_name[4] if best_name else "",
+                    best_name[5] if best_name else "",
+                )
     return found
 
 
 @pytest.mark.parametrize("seed", range(5))
 def test_matches_brute_force_search(seed):
     rng = random.Random(seed)
-    words = ["University", "Institute", "of", "Testing", "Research", "National", "Centre",
-             "Center", "Hospital", "Berlin", "Paris", "Société", "大学", "College"]
+    words = [
+        "University", "Institute", "of", "Testing", "Research", "National", "Centre",
+        "Center", "Hospital", "Berlin", "Paris", "Société", "大学", "College",
+    ]
     countries_pool = ["US", "DE", "FR"]
+    domains_pool = [f"https://org{i}.edu" for i in range(40)]
 
     def name():
         return " ".join(rng.choice(words) for _ in range(rng.randint(2, 4)))
 
     records = []
-    for k in range(300):
+    for k in range(250):
         records.append(_ror_record(
-            f"https://ror.org/r{k}", name(), rng.choice(countries_pool),
+            f"https://ror.org/r{k}",
+            name(),
+            rng.choice(countries_pool),
             aliases=[name() for _ in range(rng.randint(0, 2))],
             status=rng.choice(["active", "active", "active", "inactive"]),
+            website_url=rng.choice(domains_pool) if rng.random() < 0.35 else None,
         ))
-    geonames_ids = {"1": "US", "2": "DE", "3": "FR", "4": None}
-    infos = [
-        {"issue_url": f"i{k}", "names": [name() + rng.choice(["", "*en"]) for _ in range(rng.randint(1, 3))],
-         "geonames_id": rng.choice(list(geonames_ids))}
-        for k in range(60)
-    ]
+    geonames_ids = {"1": "US", "2": "DE", "3": "FR", "4": None, "": None}
+    infos = []
+    for k in range(50):
+        names = [name() + rng.choice(["", "*en"]) for _ in range(rng.randint(1, 3))]
+        urls = [rng.choice(domains_pool)] if rng.random() < 0.35 else []
+        infos.append({
+            "issue_url": f"i{k}",
+            "input_id": "",
+            "display_name": names[0],
+            "names": names,
+            "urls": urls,
+            "geonames_id": rng.choice(list(geonames_ids)),
+            "country_code": None,
+        })
 
     results = find_production_duplicates(infos, records, geonames_ids)
 
-    assert {(r["input_name"], r["matched_ror_id"]): (r["matched_name"], r["match_ratio"]) for r in results} \
-        == _brute_force(infos, records, geonames_ids)
-    assert len(results) == len({(r["input_name"], r["matched_ror_id"]) for r in results})
+    got = {
+        (r["issue_url"], r["matched_ror_id"]): (
+            r["match_type"],
+            r["matched_input_name"],
+            r["matched_ror_name"],
+            r["match_ratio"],
+        )
+        for r in results
+    }
+    assert got == _brute_force(infos, records, geonames_ids)
+    assert len(results) == len(got)

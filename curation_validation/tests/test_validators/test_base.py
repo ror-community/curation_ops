@@ -49,6 +49,8 @@ class TestValidatorContext:
         )
         assert ctx.csv_file is not None
         assert ctx.json_dir is not None
+        assert ctx.decisions_client is None
+        assert ctx.decision_threshold is None
 
 
 class TestBaseValidator:

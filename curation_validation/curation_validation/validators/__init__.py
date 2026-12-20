@@ -1,6 +1,5 @@
 from curation_validation.validators.validate_fields import ValidateFieldsValidator
 from curation_validation.validators.duplicate_external_ids import DuplicateExternalIdsValidator
-from curation_validation.validators.duplicate_urls import DuplicateUrlsValidator
 from curation_validation.validators.duplicate_domains import DuplicateDomainsValidator
 from curation_validation.validators.address_validation import AddressValidationValidator
 from curation_validation.validators.in_release_duplicates import InReleaseDuplicatesValidator
@@ -19,7 +18,6 @@ def register_all_validators():
     register_validator(InputFileStructureValidator())
     register_validator(ValidateFieldsValidator())
     register_validator(DuplicateExternalIdsValidator())
-    register_validator(DuplicateUrlsValidator())
     register_validator(DuplicateDomainsValidator())
     register_validator(AddressValidationValidator())
     register_validator(InReleaseDuplicatesValidator())
@@ -35,7 +33,6 @@ __all__ = [
     "InputFileStructureValidator",
     "ValidateFieldsValidator",
     "DuplicateExternalIdsValidator",
-    "DuplicateUrlsValidator",
     "DuplicateDomainsValidator",
     "AddressValidationValidator",
     "InReleaseDuplicatesValidator",

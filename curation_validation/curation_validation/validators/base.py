@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from curation_validation.core.decisions import DecisionsClient
 from curation_validation.core.loader import DataSource
 
 
@@ -13,6 +14,8 @@ class ValidatorContext:
     output_dir: Path
     data_source: Optional[DataSource]
     geonames_user: Optional[str]
+    decisions_client: Optional[DecisionsClient] = None
+    decision_threshold: Optional[float] = None
 
 
 class BaseValidator(ABC):

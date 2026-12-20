@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from curation_validation.core.decisions import DecisionsClient
 from curation_validation.core.exceptions import ConfigurationError
 from curation_validation.core.io import write_csv
 from curation_validation.core.loader import DataLoader, DataSource
@@ -36,7 +37,14 @@ def run_validators(
     data_dump_path: Optional[str],
     geonames_user: Optional[str],
     tests: list[str],
+    openai_api_key: Optional[str] = None,
+    decisions_model: Optional[str] = None,
+    decision_threshold: Optional[float] = None,
+    decisions_client: Optional[DecisionsClient] = None,
 ) -> int:
+    if decision_threshold is not None and not (0.0 <= decision_threshold <= 1.0):
+        raise ConfigurationError("decision_threshold must be between 0.0 and 1.0")
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -99,44 +107,58 @@ def run_validators(
         data_source = loader.load()
         print(f"Loaded {len(data_source)} records")
 
+    owns_decisions_client = False
+    if decisions_client is None and openai_api_key:
+        decisions_client = DecisionsClient.from_env(
+            api_key=openai_api_key,
+            model=decisions_model,
+        )
+        owns_decisions_client = True
+
     ctx = ValidatorContext(
         csv_file=csv_file,
         json_dir=json_dir,
         output_dir=output_dir,
         data_source=data_source,
         geonames_user=geonames_user,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
-    for validator in runnable:
-        can_run, reason = validator.can_run(ctx)
-        if not can_run:
-            if run_all:
-                print(f"Skipping {validator.name}: {reason}", file=sys.stderr)
-                continue
-            print(f"Error: {reason}", file=sys.stderr)
-            sys.exit(1)
+    try:
+        for validator in runnable:
+            can_run, reason = validator.can_run(ctx)
+            if not can_run:
+                if run_all:
+                    print(f"Skipping {validator.name}: {reason}", file=sys.stderr)
+                    continue
+                print(f"Error: {reason}", file=sys.stderr)
+                sys.exit(1)
 
-        run_formats = []
-        for fmt in validator.supported_formats:
-            if fmt == "csv_json":
-                if "csv_json" in available_formats:
-                    run_formats.append("csv_json")
-            elif fmt in available_formats:
-                run_formats.append(fmt)
+            run_formats = []
+            for fmt in validator.supported_formats:
+                if fmt == "csv_json":
+                    if "csv_json" in available_formats:
+                        run_formats.append("csv_json")
+                elif fmt in available_formats:
+                    run_formats.append(fmt)
 
-        for fmt in sorted(run_formats):
-            if fmt != "csv_json":
-                output_filename = f"{fmt}_{validator.output_filename}"
-            else:
-                output_filename = validator.output_filename
+            for fmt in sorted(run_formats):
+                if fmt != "csv_json":
+                    output_filename = f"{fmt}_{validator.output_filename}"
+                else:
+                    output_filename = validator.output_filename
 
-            print(f"Running {validator.name} ({fmt})...")
-            results = validator.run(ctx)
-            if results:
-                output_path = output_dir / output_filename
-                write_csv(results, output_path, validator.output_fields)
-                print(f"  {len(results)} issues -> {output_path}")
-            else:
-                print(f"  No issues found")
+                print(f"Running {validator.name} ({fmt})...")
+                results = validator.run(ctx)
+                if results:
+                    output_path = output_dir / output_filename
+                    write_csv(results, output_path, validator.output_fields)
+                    print(f"  {len(results)} issues -> {output_path}")
+                else:
+                    print(f"  No issues found")
+    finally:
+        if owns_decisions_client and decisions_client is not None:
+            decisions_client.close()
 
     return 0

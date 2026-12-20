@@ -5,15 +5,30 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from curation_validation.core.decisions import (
+    DecisionResponse,
+    DecisionUsage,
+    PredicateAnswer,
+    RefusalAnswer,
+)
 from curation_validation.validators.base import ValidatorContext
 from curation_validation.validators.address_validation import (
     AddressValidationValidator,
+    DECISIONS_PROMPT_CACHE_KEY,
+    DEFAULT_DECISION_THRESHOLD,
+    filter_address_discrepancies_with_decisions,
     query_geonames_api,
     GEONAMES_INVALID_ID,
 )
 
 
-def _make_json_ctx(tmp_path, records, geonames_user="testuser"):
+def _make_json_ctx(
+    tmp_path,
+    records,
+    geonames_user="testuser",
+    decisions_client=None,
+    decision_threshold=None,
+):
     json_dir = tmp_path / "json"
     json_dir.mkdir(parents=True, exist_ok=True)
     for i, record in enumerate(records):
@@ -26,10 +41,18 @@ def _make_json_ctx(tmp_path, records, geonames_user="testuser"):
         output_dir=tmp_path / "output",
         data_source=None,
         geonames_user=geonames_user,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
 
-def _make_csv_ctx(tmp_path, rows, geonames_user="testuser"):
+def _make_csv_ctx(
+    tmp_path,
+    rows,
+    geonames_user="testuser",
+    decisions_client=None,
+    decision_threshold=None,
+):
     csv_file = tmp_path / "input.csv"
     if not rows:
         csv_file.write_text("", encoding="utf-8")
@@ -45,6 +68,8 @@ def _make_csv_ctx(tmp_path, rows, geonames_user="testuser"):
         output_dir=tmp_path / "output",
         data_source=None,
         geonames_user=geonames_user,
+        decisions_client=decisions_client,
+        decision_threshold=decision_threshold,
     )
 
 
@@ -99,6 +124,7 @@ class TestAddressValidationMetadata:
             "issue_url", "ror_display_name", "ror_id", "geonames_id",
             "csv_city", "csv_country",
             "geonames_city", "geonames_country", "issue",
+            "discrepancy_probability",
         ]
         assert v.output_fields == expected
 
@@ -548,3 +574,152 @@ class TestGeonamesLookupBatching:
         mock_api.assert_called_once_with("999", "testuser")
         assert [r["ror_id"] for r in results] == ["r0", "r1", "r2"]
         assert all(r["issue"] == "Invalid Geonames ID - 999 does not exist in GeoNames" for r in results)
+
+
+class FakeAddressDecisionsClient:
+    """In-memory DecisionsClient double keyed by (input_city, geonames_city, input_country, geonames_country)."""
+
+    def __init__(self, outcomes: dict[tuple[str, str, str, str], float | str]):
+        self.outcomes = outcomes
+        self.calls: list[dict] = []
+
+    def decide(self, input, questions, **kwargs):
+        self.calls.append({"input": input, "questions": list(questions), "kwargs": kwargs})
+        answers = []
+        for q in questions:
+            data = q.instructions[1].data
+            key = (
+                data["input_city"],
+                data["geonames_city"],
+                data["input_country"],
+                data["geonames_country"],
+            )
+            outcome = self.outcomes.get(key, 1.0)
+            if outcome == "refusal":
+                answers.append(RefusalAnswer(name=q.name))
+            else:
+                answers.append(PredicateAnswer(name=q.name, probability=float(outcome)))
+        return DecisionResponse(
+            model="gpt-6-luna",
+            answers=tuple(answers),
+            usage=DecisionUsage(input_tokens=40, total_tokens=40),
+        )
+
+
+class TestAddressValidationDecisionsAPI:
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_filters_benign_variants_keeps_real_mismatches_and_deduplicates_questions(
+        self, mock_api, tmp_path
+    ):
+        mock_api.side_effect = lambda gid, user: {
+            "1": ("München", "Germany"),
+            "2": ("Chicago", "United States"),
+        }[gid]
+        rows = [
+            _csv_row(ror_id="r1", geonames_id="1", city="Munich", country="Germany"),
+            _csv_row(ror_id="r2", geonames_id="1", city="Munich", country="Germany"),
+            _csv_row(ror_id="r3", geonames_id="2", city="Boston", country="United States"),
+        ]
+        client = FakeAddressDecisionsClient({
+            ("Munich", "München", "Germany", "Germany"): 0.03,
+            ("Boston", "Chicago", "United States", "United States"): 0.97,
+        })
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=client)
+
+        results = AddressValidationValidator().run(ctx)
+
+        assert len(client.calls) == 1
+        assert client.calls[0]["kwargs"]["prompt_cache_key"] == DECISIONS_PROMPT_CACHE_KEY
+        # Two identical Munich->München rows deduplicated into one question + Boston->Chicago.
+        assert len(client.calls[0]["questions"]) == 2
+        assert len(results) == 1
+        assert results[0]["ror_id"] == "r3"
+        assert results[0]["discrepancy_probability"] == 0.97
+
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_keeps_hard_errors_without_sending_them_to_decisions_api(self, mock_api, tmp_path):
+        mock_api.side_effect = lambda gid, user: {
+            "bad": (GEONAMES_INVALID_ID, GEONAMES_INVALID_ID),
+            "err": ("", ""),
+            "ok_variant": ("Zürich", "Switzerland"),
+        }[gid]
+        rows = [
+            _csv_row(ror_id="r_invalid", geonames_id="bad", city="X", country="Y"),
+            _csv_row(ror_id="r_variant", geonames_id="ok_variant", city="Zurich", country="Switzerland"),
+            _csv_row(ror_id="r_api_err", geonames_id="err", city="X", country="Y"),
+        ]
+        client = FakeAddressDecisionsClient({
+            ("Zurich", "Zürich", "Switzerland", "Switzerland"): 0.02,
+        })
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=client)
+
+        results = AddressValidationValidator().run(ctx)
+
+        assert len(client.calls) == 1
+        assert len(client.calls[0]["questions"]) == 1
+        assert [(r["ror_id"], r["discrepancy_probability"]) for r in results] == [
+            ("r_invalid", ""),
+            ("r_api_err", ""),
+        ]
+
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_only_hard_errors_makes_no_decisions_api_calls(self, mock_api, tmp_path):
+        mock_api.return_value = (GEONAMES_INVALID_ID, GEONAMES_INVALID_ID)
+        rows = [_csv_row(ror_id="r1", geonames_id="999")]
+        client = FakeAddressDecisionsClient({})
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=client)
+
+        results = AddressValidationValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["discrepancy_probability"] == ""
+        assert client.calls == []
+
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_refusal_kept_fail_open_and_logged(self, mock_api, tmp_path, caplog):
+        mock_api.return_value = ("Shelbyville", "United States")
+        records = [
+            _json_record(ror_id="https://ror.org/001", geonames_id=12345,
+                         city="Springfield", country="United States"),
+        ]
+        client = FakeAddressDecisionsClient({
+            ("Springfield", "Shelbyville", "United States", "United States"): "refusal",
+        })
+        ctx = _make_json_ctx(tmp_path, records, decisions_client=client)
+
+        results = AddressValidationValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["discrepancy_probability"] == "refusal"
+        assert "refused" in caplog.text.lower()
+
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_decision_threshold_override(self, mock_api, tmp_path):
+        mock_api.return_value = ("Shelbyville", "United States")
+        rows = [_csv_row(ror_id="r1", geonames_id="1", city="Springfield", country="United States")]
+        client = FakeAddressDecisionsClient({
+            ("Springfield", "Shelbyville", "United States", "United States"): 0.65,
+        })
+
+        ctx_keep = _make_csv_ctx(tmp_path, rows, decisions_client=client, decision_threshold=0.5)
+        assert len(AddressValidationValidator().run(ctx_keep)) == 1
+
+        ctx_drop = _make_csv_ctx(tmp_path, rows, decisions_client=client, decision_threshold=0.8)
+        assert AddressValidationValidator().run(ctx_drop) == []
+
+    @patch("curation_validation.validators.address_validation.query_geonames_api")
+    def test_standalone_populates_empty_probability(self, mock_api, tmp_path):
+        mock_api.return_value = ("München", "Germany")
+        rows = [_csv_row(ror_id="r1", geonames_id="1", city="Munich", country="Germany")]
+        ctx = _make_csv_ctx(tmp_path, rows, decisions_client=None)
+
+        results = AddressValidationValidator().run(ctx)
+
+        assert len(results) == 1
+        assert results[0]["discrepancy_probability"] == ""
+
+    def test_invalid_threshold_raises(self):
+        client = FakeAddressDecisionsClient({})
+        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+            filter_address_discrepancies_with_decisions([], client, threshold=-0.1)
+        assert DEFAULT_DECISION_THRESHOLD == 0.5
