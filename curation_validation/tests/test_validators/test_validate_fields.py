@@ -329,6 +329,10 @@ class TestValidateEstablished:
         assert len(errors) == 1
         assert "not a valid year format" in errors[0]
 
+    def test_delete_value(self):
+        assert validate_established("delete") == []
+        assert validate_established("Delete") == []
+
 
 class TestValidateWikipediaUrl:
     def test_valid_wikipedia_url(self):
@@ -559,6 +563,10 @@ class TestParseUpdateField:
     def test_mixed_operations_with_replace(self):
         result = parse_update_field("val1;add==val2")
         assert result == {"replace": ["val1"], "add": ["val2"]}
+
+    def test_multiple_delete_continuation_values(self):
+        result = parse_update_field("delete==val1;val2")
+        assert result == {"delete": ["val1", "val2"]}
 
 
 class TestValidateUpdates:
@@ -831,6 +839,38 @@ class TestCsvUpdateRecords:
         results = validator.run(ctx)
         link_errors = [r for r in results if r["field"] == "links.type.website"]
         assert len(link_errors) >= 1
+
+    def test_established_delete_field_valid(self, validator, tmp_path):
+        row = _update_csv_row(
+            id="https://ror.org/03rp0q895",
+            status="",
+            types="",
+            established="delete",
+            **{"links.type.website": "delete==https://www.uae.edu.sv"},
+        )
+        ctx = _make_csv_ctx(tmp_path, [row])
+        results = validator.run(ctx)
+        assert results == []
+
+    def test_established_replace_delete_valid(self, validator, tmp_path):
+        row = _update_csv_row(
+            status="",
+            types="",
+            established="replace==delete",
+        )
+        ctx = _make_csv_ctx(tmp_path, [row])
+        results = validator.run(ctx)
+        assert results == []
+
+    def test_multi_value_delete_continuation_not_validated(self, validator, tmp_path):
+        row = _update_csv_row(
+            status="",
+            types="",
+            **{"links.type.website": "delete==not-a-url-1;not-a-url-2"},
+        )
+        ctx = _make_csv_ctx(tmp_path, [row])
+        results = validator.run(ctx)
+        assert results == []
 
 
 class TestJsonValidation:

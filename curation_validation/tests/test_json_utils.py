@@ -91,6 +91,11 @@ class TestSimplifyJson:
         result = simplify_json(record)
         assert [] not in result["all"]
 
+    def test_null_established_yields_empty_list(self):
+        record = {**SAMPLE_RECORD, "established": None}
+        result = simplify_json(record)
+        assert result["established"] == []
+
 
 class TestSimplifyAndInvertJson:
     def test_returns_simplified_and_inverted(self):
@@ -102,3 +107,8 @@ class TestSimplifyAndInvertJson:
         _, inverted = simplify_and_invert_json(SAMPLE_RECORD)
         assert "external_ids.type.wikidata.preferred" in inverted["Q12345"]
         assert "external_ids.type.wikidata.all" in inverted["Q12345"]
+
+    def test_null_established_yields_empty_list(self):
+        record = {**SAMPLE_RECORD, "established": None}
+        simplified, _ = simplify_and_invert_json(record)
+        assert simplified["established"] == []
