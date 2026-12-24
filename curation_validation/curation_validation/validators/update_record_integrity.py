@@ -103,7 +103,7 @@ def check_if_updates_applied(csv_file, json_directory):
             if "*" in value:
                 value = value.split("*")[0]
 
-            if field in ("locations.geonames_id", "established"):
+            if field in ("locations.geonames_id", "established") and value.lower() != "delete":
                 value = int(value)
 
             if field == "types":

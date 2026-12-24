@@ -68,6 +68,8 @@ def validate_links(field_value: str) -> list[str]:
 
 
 def validate_established(field_value: str) -> list[str]:
+    if field_value.lower() == "delete":
+        return []
     try:
         year = int(field_value)
         if 1000 <= year <= 9999:
@@ -174,16 +176,21 @@ def validate_field_value(field_name: str, field_value: str) -> list[str]:
 def parse_update_field(update_str: str) -> dict[str, list[str]]:
     updates = {}
     parts = update_str.split(';')
+    current_change_type = None
     for part in parts:
         subparts = part.split('==', 1)
         if len(subparts) == 2:
-            change_type, value = subparts[0].strip(), subparts[1].strip()
-            if change_type in updates:
-                updates[change_type].append(value)
+            current_change_type = subparts[0].strip()
+            value = subparts[1].strip()
+            if current_change_type in updates:
+                updates[current_change_type].append(value)
             else:
-                updates[change_type] = [value]
+                updates[current_change_type] = [value]
         else:
-            updates.setdefault('replace', []).append(subparts[0].strip())
+            if current_change_type:
+                updates[current_change_type].append(subparts[0].strip())
+            else:
+                updates.setdefault('replace', []).append(subparts[0].strip())
     return updates
 
 

@@ -28,7 +28,7 @@ def simplify_json(j):
 
     simplified['status'] = [j.get('status', [])]
     simplified['types'] = j.get('types', [])
-    simplified['established'] = [j.get('established', [])]
+    simplified['established'] = [j['established']] if j.get('established') is not None else []
     simplified['locations.geonames_id'] = [
         location['geonames_id'] for location in j.get('locations', [])
     ]
@@ -79,7 +79,7 @@ def simplify_and_invert_json(j):
 
     simplified['status'] = [j.get('status', [])]
     simplified['types'] = j.get('types', [])
-    simplified['established'] = [j.get('established', [])]
+    simplified['established'] = [j['established']] if j.get('established') is not None else []
     simplified['locations.geonames_id'] = [
         location['geonames_id'] for location in j.get('locations', [])
     ]

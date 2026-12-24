@@ -360,6 +360,33 @@ class TestReplaceDelete:
         assert len(results) == 1
         assert results[0]["status"] == "still_present"
 
+    def test_established_delete_not_flagged_when_null(self, tmp_path):
+        for raw_value in ("delete", "replace==delete"):
+            sub_dir = tmp_path / raw_value.replace("=", "_")
+            sub_dir.mkdir()
+            csv_rows = [{
+                "id": "https://ror.org/01abc2345",
+                "html_url": "https://github.com/issues/1",
+                "established": raw_value,
+            }]
+            json_record = _minimal_json_record(established=None)
+            ctx = _make_ctx(sub_dir, csv_rows, {"01abc2345": json_record})
+            results = check_if_updates_applied(ctx.csv_file, ctx.json_dir)
+            assert results == []
+
+    def test_established_delete_flagged_when_still_present(self, tmp_path):
+        csv_rows = [{
+            "id": "https://ror.org/01abc2345",
+            "html_url": "https://github.com/issues/1",
+            "established": "delete",
+        }]
+        json_record = _minimal_json_record(established=1973)
+        ctx = _make_ctx(tmp_path, csv_rows, {"01abc2345": json_record})
+        results = check_if_updates_applied(ctx.csv_file, ctx.json_dir)
+        assert len(results) == 1
+        assert results[0]["status"] == "still_present"
+        assert results[0]["field"] == "established"
+
 
 class TestIntegerFields:
     def test_established_as_integer(self, tmp_path):
